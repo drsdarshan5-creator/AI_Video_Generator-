@@ -34,7 +34,7 @@ build/
 .cache/
 
 # Local AI models
-models/
+/models/
 *.gguf
 *.safetensors
 *.pt
