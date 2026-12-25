@@ -32,6 +32,7 @@ const PROVIDER_LABELS = {
   video: {
     placeholder: 'Placeholder video',
     cogvideox: 'CogVideoX',
+    wan22: 'Wan 2.2 TI2V-5B',
   },
   audio: {
     placeholder: 'Placeholder audio',
