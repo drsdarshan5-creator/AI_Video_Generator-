@@ -2,7 +2,7 @@ const configuredApiBase = import.meta.env.VITE_API_BASE_URL || '/api';
 const API_BASE = configuredApiBase.replace(/\/+$/, '');
 const REQUEST_TIMEOUT_MS = {
   default: 30000,
-  story: 300000,
+  story: 620000,
   voice: 600000,
   image: 600000,
   audio: 930000,

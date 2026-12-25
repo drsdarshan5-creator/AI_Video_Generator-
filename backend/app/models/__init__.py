@@ -170,7 +170,7 @@ class StoryAnalysisRequest(BaseModel):
     prompt: str = Field(..., min_length=10, description="Raw story idea or narrative premise")
     genre: Optional[str] = Field(default="Cinematic Drama", description="Genre style and visual motif")
     target_duration_minutes: Optional[int] = Field(default=1, ge=1, le=120, description="Target movie duration in minutes")
-    provider: Optional[str] = Field(default="rule_based", description="Story analyzer provider ('rule_based' or 'local_llm')")
+    provider: Optional[str] = Field(default=None, description="Story analyzer provider ('rule_based' or 'local_llm'); defaults to STORY_ANALYZER_PROVIDER")
     project_id: Optional[str] = Field(default=None, description="Optional parent project identifier")
 
 

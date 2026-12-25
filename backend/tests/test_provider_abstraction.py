@@ -69,14 +69,11 @@ def test_rule_based_character_and_scene_interface_methods():
 
 @pytest.mark.anyio
 async def test_local_provider_is_cleanly_unavailable():
-    provider = LocalLLMStoryProvider()
+    provider = LocalLLMStoryProvider(base_url="http://127.0.0.1:9")
     assert provider.is_available() is False
 
     with pytest.raises(ProviderNotAvailableError, match="rule_based"):
         await provider.analyze(prompt="A valid story premise")
-
-    with pytest.raises(ProviderNotAvailableError, match="rule_based"):
-        provider.extract_characters("A valid story premise", "Drama")
 
 
 def test_invalid_provider_configuration_is_rejected():

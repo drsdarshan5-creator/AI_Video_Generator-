@@ -68,7 +68,7 @@ service and is not suitable for a shared or deployed environment.
 
 | Asset | Default | Optional provider | Runtime |
 |---|---|---|---|
-| Story analysis | `rule_based` | `local_llm` | Isolated CPU llama.cpp environment and a separately downloaded local GGUF |
+| Story analysis | `rule_based` | `local_llm` | Local [Ollama](https://ollama.com) server with a pulled model (default `qwen3:8b`) |
 | Storyboard image | `placeholder` | `onnx_directml` | ONNX Runtime DirectML and local SD 1.5 ONNX files; verified dimensions are 512×512 |
 | Dialogue voice | `placeholder` | `piper_onnx` | Piper + ONNX Runtime DirectML and a local Piper ONNX voice |
 | Scene video | `placeholder` | `cogvideox` | Isolated `.venv-video-cogvideox`, NVIDIA CUDA, local/cached CogVideoX-2B |
@@ -94,6 +94,27 @@ Generated media locations:
 - Scene audio: `generated/audio/`
 - Scene videos: `generated/videos/`
 - Final movies: `generated/movies/`
+
+### Local LLM story analysis
+
+`rule_based` only extracts a title and logline; its characters and scenes are
+fixed demo content. For real story breakdowns use `local_llm`, which sends the
+premise to a local [Ollama](https://ollama.com) server and constrains the reply
+to a JSON schema (characters with reusable appearance descriptions, scenes with
+sluglines, dialogue, durations and short image prompts). The scene count scales
+with the target duration: about one scene per 8 seconds, between 3 and 24.
+
+```powershell
+ollama pull qwen3:8b      # ~5 GB; fits an 8 GB GPU
+# on a 6 GB GPU use: ollama pull qwen3:4b  and set LOCAL_LLM_MODEL=qwen3:4b
+```
+
+Then set `STORY_ANALYZER_PROVIDER=local_llm` in `backend/.env`. Ollama must be
+running (`ollama serve`, or the Ollama desktop app). By default the model is
+unloaded after each story (`LOCAL_LLM_KEEP_ALIVE=0`) so the GPU is free for
+image and video generation; `LOCAL_LLM_THINK=false` disables Qwen3's slow
+reasoning phase. Other settings: `LOCAL_LLM_BASE_URL`, `LOCAL_LLM_CONTEXT_SIZE`,
+`LOCAL_LLM_TEMPERATURE`, `LOCAL_LLM_TIMEOUT_SECONDS`.
 
 ### Optional ONNX DirectML Storyboard Provider
 
