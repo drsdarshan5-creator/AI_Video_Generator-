@@ -66,6 +66,9 @@ class BaseVideoProvider(ABC):
     """Runtime-neutral interface for scene-video generation backends."""
 
     name = "base"
+    # Providers that can animate a still (image-to-video) receive the scene's
+    # storyboard image from the scene-video route.
+    supports_image_input = False
 
     @abstractmethod
     def is_available(self) -> bool:

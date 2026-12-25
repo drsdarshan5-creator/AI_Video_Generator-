@@ -293,8 +293,19 @@ async def generate_scene_video(
             )
         scene = matching_scenes[0]
 
+    image_update = {}
+    if (
+        getattr(video_service.video_provider, "supports_image_input", False)
+        and request.image_path is None
+        and not request.image_url
+        and scene.image_url
+    ):
+        # Image-to-video providers animate the scene's storyboard frame.
+        image_update["image_url"] = scene.image_url
+
     generation_request = request.model_copy(
         update={
+            **image_update,
             "scene_id": request.scene_id
             or str(scene.id or f"{scene.story_id}:{scene.scene_number}"),
             "story_id": request.story_id or scene.story_id,

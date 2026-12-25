@@ -177,3 +177,39 @@ async def test_scene_audio_route_adds_public_url_without_changing_result_fields(
     assert response["provider"] == "local_audio"
     assert response["output_path"] == str(output_path)
     assert response["audio_url"] == "/generated/audio/scene.wav"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("supports_image", [True, False])
+async def test_scene_video_route_passes_storyboard_only_to_image_capable_providers(
+    monkeypatch, tmp_path, supports_image
+):
+    media_root = tmp_path / "generated"
+    output_path = media_root / "videos" / "scene.mp4"
+    output_path.parent.mkdir(parents=True)
+    output_path.write_bytes(b"mp4")
+    monkeypatch.setattr(settings, "MEDIA_ROOT", media_root)
+
+    class RecordingProvider(GeneratedVideoProvider):
+        supports_image_input = supports_image
+
+        async def generate_video(self, request):
+            self.request = request
+            return await super().generate_video(request)
+
+    provider = RecordingProvider(output_path)
+    monkeypatch.setattr(scenes_route, "video_service", VideoService(video_provider=provider))
+    monkeypatch.setattr(
+        scenes_route,
+        "_SCENES_STORE",
+        [make_scene(image_url="/generated/images/scene_1.png")],
+    )
+
+    await scenes_route.generate_scene_video(
+        1,
+        VideoGenerationRequest(story_id="frontend-story", prompt="A harbor at night."),
+        FakeSession([]),
+    )
+
+    expected = "/generated/images/scene_1.png" if supports_image else None
+    assert provider.request.image_url == expected
