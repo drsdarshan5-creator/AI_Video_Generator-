@@ -7,6 +7,7 @@ from pathlib import Path
 # Add backend to path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.config import settings
 from app.main import app
 from app.database import AsyncSessionLocal, init_db
 from app.services.ai import (
@@ -34,14 +35,12 @@ async def test_provider_registry():
 
     local_provider = get_provider("local_llm")
     assert isinstance(local_provider, LocalLLMStoryProvider)
-    assert local_provider.is_available() is False
 
-    # Attempting analyze on inactive local_llm should raise ProviderNotAvailableError
-    try:
-        await local_provider.analyze(prompt="Test prompt that is long enough")
-        assert False, "Expected ProviderNotAvailableError"
-    except ProviderNotAvailableError:
-        pass
+    # An unreachable Ollama server surfaces as ProviderNotAvailableError
+    unreachable = LocalLLMStoryProvider(base_url="http://127.0.0.1:9")
+    assert unreachable.is_available() is False
+    with pytest.raises(ProviderNotAvailableError):
+        await unreachable.analyze(prompt="Test prompt that is long enough")
 
     # Requesting unknown provider raises InvalidProviderError
     try:
@@ -221,8 +220,9 @@ async def test_existing_endpoints_preserved():
 
 
 @pytest.mark.anyio
-async def test_validation_and_error_handling():
-    """Test validation errors and provider stub behavior."""
+async def test_validation_and_error_handling(monkeypatch):
+    """Test validation errors and unavailable-provider behavior."""
+    monkeypatch.setattr(settings, "LOCAL_LLM_BASE_URL", "http://127.0.0.1:9")
     await init_db()
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
@@ -230,13 +230,13 @@ async def test_validation_and_error_handling():
         res_short = await client.post("/api/story/analyze", json={"prompt": "Short"})
         assert res_short.status_code == 422
 
-        # Inactive local_llm provider returns 400
+        # Unreachable local_llm provider returns 400
         res_local = await client.post("/api/story/analyze", json={
             "prompt": "A valid narrative premise that meets the length threshold.",
             "provider": "local_llm",
         })
         assert res_local.status_code == 400
-        assert "Local LLM provider" in res_local.json()["detail"]
+        assert "Ollama" in res_local.json()["detail"]
 
         # Unknown provider returns 400
         res_unknown = await client.post("/api/story/analyze", json={

@@ -130,11 +130,16 @@ class Settings(BaseSettings):
             raise ValueError("COGVIDEOX_DTYPE must be 'float16' or 'bfloat16'.")
         return normalized
 
-    # Local LLM Configuration (Step 2)
-    LOCAL_LLM_MODEL_PATH: Path = MODELS_DIR / "qwen2.5-3b-instruct-q4_k_m.gguf"
-    LOCAL_LLM_N_GPU_LAYERS: int = -1
-    LOCAL_LLM_CONTEXT_SIZE: int = 4096
-    LOCAL_LLM_FALLBACK_TO_RULE_BASED: bool = True
+    # Local LLM story analysis via an Ollama server (STORY_ANALYZER_PROVIDER=local_llm)
+    LOCAL_LLM_BASE_URL: str = "http://127.0.0.1:11434"
+    LOCAL_LLM_MODEL: str = "qwen3:8b"
+    LOCAL_LLM_CONTEXT_SIZE: int = Field(default=8192, ge=2048, le=131072)
+    LOCAL_LLM_TEMPERATURE: float = Field(default=0.7, ge=0.0, le=2.0)
+    LOCAL_LLM_TIMEOUT_SECONDS: int = Field(default=600, ge=10, le=3600)
+    # "0" unloads the model after each story so the GPU is free for media models.
+    LOCAL_LLM_KEEP_ALIVE: str = "0"
+    # Disable the "thinking" phase of reasoning models (Qwen3 etc.); None omits the flag.
+    LOCAL_LLM_THINK: Optional[bool] = False
 
     # Storyboard image provider settings
     IMAGE_PROVIDER: str = "placeholder"
@@ -144,13 +149,6 @@ class Settings(BaseSettings):
     IMAGE_OUTPUT_DIR: Path = GENERATED_DIR / "images"
     IMAGE_WIDTH: int = Field(default=1280, gt=0)
     IMAGE_HEIGHT: int = Field(default=720, gt=0)
-
-    @property
-    def resolved_local_llm_model_path(self) -> Path:
-        """Resolve model path to absolute path relative to BASE_DIR if not absolute."""
-        if self.LOCAL_LLM_MODEL_PATH.is_absolute():
-            return self.LOCAL_LLM_MODEL_PATH
-        return BASE_DIR / self.LOCAL_LLM_MODEL_PATH
 
     @property
     def resolved_piper_model_path(self) -> Path:
