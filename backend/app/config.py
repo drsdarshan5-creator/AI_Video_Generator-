@@ -130,6 +130,64 @@ class Settings(BaseSettings):
             raise ValueError("COGVIDEOX_DTYPE must be 'float16' or 'bfloat16'.")
         return normalized
 
+    # Optional Wan 2.2 TI2V-5B provider (VIDEO_PROVIDER=wan22). Runs in its own
+    # isolated environment; defaults are sized for an 8 GB NVIDIA GPU.
+    WAN22_MODEL_ID: str = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+    WAN22_MODEL_REVISION: Optional[str] = None
+    WAN22_MODEL_PATH: Optional[Path] = None
+    WAN22_CACHE_DIR: Optional[Path] = None
+    WAN22_LOCAL_FILES_ONLY: bool = False
+    WAN22_PYTHON_PATH: Path = (
+        BASE_DIR
+        / ".venv-video-wan22"
+        / ("Scripts" if os.name == "nt" else "bin")
+        / ("python.exe" if os.name == "nt" else "python")
+    )
+    WAN22_WIDTH: int = Field(default=832, ge=256, le=1280)
+    WAN22_HEIGHT: int = Field(default=480, ge=256, le=1280)
+    WAN22_FPS: float = Field(default=24.0, ge=8.0, le=30.0)
+    WAN22_DEFAULT_FRAMES: int = Field(default=81, ge=5, le=121)
+    WAN22_MAX_FRAMES: int = Field(default=121, ge=5, le=241)
+    WAN22_STEPS: int = Field(default=30, ge=1, le=100)
+    WAN22_GUIDANCE_SCALE: float = Field(default=5.0, ge=0.0, le=20.0)
+    WAN22_OFFLOAD: str = "group"
+    WAN22_GROUP_OFFLOAD_USE_STREAM: bool = False
+    WAN22_VAE_TILING: bool = True
+    WAN22_SEED: int = Field(default=42, ge=0)
+    WAN22_USE_STORYBOARD_IMAGE: bool = True
+    WAN22_NEGATIVE_PROMPT: str = (
+        "oversaturated, overexposed, static, blurry details, subtitles, text, "
+        "watermark, low quality, jpeg artifacts, ugly, deformed, extra fingers, "
+        "poorly drawn hands, poorly drawn face, malformed limbs, fused fingers, "
+        "still frame, cluttered background, walking backwards"
+    )
+    WAN22_OUTPUT_DIR: Path = GENERATED_DIR / "videos"
+    WAN22_TIMEOUT_SECONDS: int = Field(default=3600, ge=60, le=14400)
+
+    @field_validator("WAN22_WIDTH", "WAN22_HEIGHT")
+    @classmethod
+    def validate_wan22_dimensions(cls, value: int) -> int:
+        if value % 32 != 0:
+            raise ValueError("Wan 2.2 width and height must be multiples of 32.")
+        return value
+
+    @field_validator("WAN22_DEFAULT_FRAMES", "WAN22_MAX_FRAMES")
+    @classmethod
+    def validate_wan22_frames(cls, value: int) -> int:
+        if (value - 1) % 4 != 0:
+            raise ValueError("Wan 2.2 frame counts must be 4n+1 (e.g. 49, 81, 121).")
+        return value
+
+    @field_validator("WAN22_OFFLOAD")
+    @classmethod
+    def validate_wan22_offload(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"group", "sequential", "model", "none"}:
+            raise ValueError(
+                "WAN22_OFFLOAD must be 'group', 'sequential', 'model', or 'none'."
+            )
+        return normalized
+
     # Local LLM story analysis via an Ollama server (STORY_ANALYZER_PROVIDER=local_llm)
     LOCAL_LLM_BASE_URL: str = "http://127.0.0.1:11434"
     LOCAL_LLM_MODEL: str = "qwen3:8b"
