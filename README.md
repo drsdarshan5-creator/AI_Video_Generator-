@@ -338,8 +338,8 @@ automatically synthesized.
 Start PostgreSQL before running the full backend suite. From the project root:
 
 ```powershell
-$env:PYTHONPATH='backend'
-python -m pytest backend/tests -v
+python -m pip install -r backend/requirements-dev.txt
+python -m pytest -v
 python -m pip check
 Set-Location frontend
 npm ci
