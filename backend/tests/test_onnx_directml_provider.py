@@ -58,8 +58,8 @@ def fake_core_result(prompt, seed, sessions):
 
 
 def test_provider_registration_and_configuration_selection(monkeypatch):
-    assert settings.IMAGE_PROVIDER == "placeholder"
-    assert isinstance(get_image_provider(), PlaceholderImageProvider)
+    assert settings.IMAGE_PROVIDER == "onnx_directml"
+    assert isinstance(get_image_provider(), OnnxDirectMLImageProvider)
     assert isinstance(get_image_provider("onnx_directml"), OnnxDirectMLImageProvider)
     assert "placeholder" in list_image_providers()
     assert "onnx_directml" in list_image_providers()

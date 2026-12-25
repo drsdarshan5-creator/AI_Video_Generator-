@@ -49,6 +49,25 @@ async def test_rule_based_provider_returns_structured_analysis():
     assert result["logline"]
 
 
+def test_rule_based_video_prompts_preserve_and_distinguish_user_premises():
+    provider = RuleBasedStoryProvider()
+    characters = provider.extract_characters(
+        "A scientist discovers an impossible signal.",
+        "Drama",
+    )
+    first_premise = "A man dances on the road with his friends."
+    second_premise = "A sailboat crosses a quiet lake at sunrise."
+
+    first_scenes = provider.generate_scenes(first_premise, characters, 1, "Drama")
+    second_scenes = provider.generate_scenes(second_premise, characters, 1, "Drama")
+
+    assert len(first_scenes) == 3
+    assert all(first_premise in scene["visual_prompt"] for scene in first_scenes)
+    assert all(first_premise in scene["action_description"] for scene in first_scenes)
+    assert first_scenes[0]["visual_prompt"] != second_scenes[0]["visual_prompt"]
+    assert all("RESEARCH FACILITY" not in scene["heading"] for scene in first_scenes)
+
+
 def test_rule_based_character_and_scene_interface_methods():
     provider = RuleBasedStoryProvider()
     characters = provider.extract_characters(

@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from ..config import settings
+from ..services.orchestration.provider_registry import get_provider_catalog
 
 router = APIRouter()
 
@@ -14,3 +15,9 @@ async def get_configured_providers():
         "video": settings.VIDEO_PROVIDER,
         "audio": settings.AUDIO_PROVIDER,
     }
+
+
+@router.get("/status", response_model=dict)
+async def get_provider_status():
+    """Expose registered provider readiness and safe runtime details."""
+    return get_provider_catalog()

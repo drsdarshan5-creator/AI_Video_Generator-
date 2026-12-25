@@ -47,6 +47,11 @@ class StoryAnalyzerService:
         """
         provider_name = request.provider or self.default_provider_name
         provider = get_provider(provider_name)
+        logger.info(
+            "Analyzing original user prompt=%r with story provider=%s",
+            request.prompt,
+            provider.provider_name,
+        )
 
         # Run narrative decomposition through the selected provider
         try:

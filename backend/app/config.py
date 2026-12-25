@@ -33,8 +33,8 @@ class Settings(BaseSettings):
     # AI Service Settings
     STORY_ANALYZER_PROVIDER: str = "rule_based"
     DEFAULT_GENRE: str = "Cinematic Drama"
-    VOICE_PROVIDER: str = "placeholder"
-    AUDIO_PROVIDER: str = "placeholder"
+    VOICE_PROVIDER: str = "piper_onnx"
+    AUDIO_PROVIDER: str = "ai_audio"
     AUDIO_OUTPUT_DIR: Path = GENERATED_DIR / "audio"
     AUDIO_DEFAULT_SAMPLE_RATE: int = Field(default=22050, gt=0)
     AUDIO_DEFAULT_CHANNELS: int = Field(default=1, gt=0)
@@ -49,14 +49,14 @@ class Settings(BaseSettings):
         / ("python.exe" if os.name == "nt" else "python")
     )
     AI_AUDIO_DEVICE: str = "cuda"
-    AI_AUDIO_MAX_DURATION_SECONDS: float = Field(default=5.0, gt=0, le=10.0)
+    AI_AUDIO_MAX_DURATION_SECONDS: float = Field(default=10.0, gt=0, le=10.0)
     AI_AUDIO_STEPS: int = Field(default=20, ge=1, le=200)
     AI_AUDIO_SEED: int = Field(default=42, ge=0)
     AI_AUDIO_TIMEOUT_SECONDS: int = Field(default=900, ge=30, le=3600)
     PIPER_MODEL_PATH: Path = Path(
         "models/voice/en_US-hifi_tts_92-medium/en_US-hifi_tts_92-medium.onnx"
     )
-    VIDEO_PROVIDER: str = "placeholder"
+    VIDEO_PROVIDER: str = "cogvideox"
     VIDEO_MODEL_PATH: Path = BASE_DIR / "models" / "video"
     VIDEO_OUTPUT_DIR: Path = GENERATED_DIR / "videos"
     VIDEO_DEFAULT_WIDTH: int = Field(default=1280, gt=0)
@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     VIDEO_DEFAULT_FPS: float = Field(default=24.0, gt=0)
     VIDEO_DEFAULT_DURATION_SECONDS: float = Field(default=5.0, gt=0)
 
-    # Optional CogVideoX provider. Its runtime is isolated from the backend env.
+    # CogVideoX runtime is isolated from the backend environment.
     COGVIDEOX_MODEL_ID: str = "zai-org/CogVideoX-2b"
     COGVIDEOX_MODEL_REVISION: str = (
         "1137dacfc2c9c012bed6a0793f4ecf2ca8e7ba01"
@@ -79,18 +79,18 @@ class Settings(BaseSettings):
     )
     COGVIDEOX_WIDTH: int = Field(default=720, ge=16, le=720)
     COGVIDEOX_HEIGHT: int = Field(default=480, ge=16, le=480)
-    COGVIDEOX_FRAMES: int = Field(default=8, ge=4, le=49)
+    COGVIDEOX_FRAMES: int = Field(default=16, ge=4, le=49)
     COGVIDEOX_FPS: float = Field(default=8.0, ge=1.0, le=30.0)
-    COGVIDEOX_STEPS: int = Field(default=2, ge=1, le=50)
-    COGVIDEOX_GUIDANCE_SCALE: float = Field(default=1.0, ge=0.0, le=20.0)
-    COGVIDEOX_SCHEDULER: str = "ddim"
-    COGVIDEOX_CPU_OFFLOAD: str = "sequential"
+    COGVIDEOX_STEPS: int = Field(default=18, ge=1, le=50)
+    COGVIDEOX_GUIDANCE_SCALE: float = Field(default=6.0, ge=0.0, le=20.0)
+    COGVIDEOX_SCHEDULER: str = "dpm"
+    COGVIDEOX_CPU_OFFLOAD: str = "hybrid"
     COGVIDEOX_USE_DYNAMIC_CFG: bool = False
     COGVIDEOX_ATTENTION_SLICING: bool = False
     COGVIDEOX_VAE_SLICING: bool = True
     COGVIDEOX_VAE_TILING: bool = True
     COGVIDEOX_DTYPE: str = "float16"
-    COGVIDEOX_LOCAL_FILES_ONLY: bool = False
+    COGVIDEOX_LOCAL_FILES_ONLY: bool = True
     COGVIDEOX_SEED: int = Field(default=42, ge=0)
     COGVIDEOX_OUTPUT_DIR: Path = GENERATED_DIR / "videos"
     COGVIDEOX_TIMEOUT_SECONDS: int = Field(default=1800, ge=30, le=7200)
@@ -137,13 +137,13 @@ class Settings(BaseSettings):
     LOCAL_LLM_FALLBACK_TO_RULE_BASED: bool = True
 
     # Storyboard image provider settings
-    IMAGE_PROVIDER: str = "placeholder"
+    IMAGE_PROVIDER: str = "onnx_directml"
     IMAGE_MODEL_PATH: Path = BASE_DIR / "models" / "image"
     IMAGE_MODEL_DIR: Path = BASE_DIR / "models" / "image" / "sd15-onnx"
     IMAGE_SEED: int = Field(default=42, ge=0)
     IMAGE_OUTPUT_DIR: Path = GENERATED_DIR / "images"
-    IMAGE_WIDTH: int = Field(default=1280, gt=0)
-    IMAGE_HEIGHT: int = Field(default=720, gt=0)
+    IMAGE_WIDTH: int = Field(default=512, gt=0)
+    IMAGE_HEIGHT: int = Field(default=512, gt=0)
 
     @property
     def resolved_local_llm_model_path(self) -> Path:

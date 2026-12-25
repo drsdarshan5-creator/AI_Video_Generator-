@@ -37,11 +37,11 @@ _MUSIC_CUES = re.compile(
 
 class SceneAudioOptions(BaseModel):
     """Optional controls for generating non-dialogue audio from a stored scene."""
-
     story_id: Optional[str] = None
     audio_type: Optional[SceneAudioType] = None
     duration_seconds: Optional[float] = Field(default=None, gt=0)
     seed: Optional[int] = Field(default=None, ge=0)
+    provider: Optional[str] = None
 
     @field_validator("duration_seconds")
     @classmethod

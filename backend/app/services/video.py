@@ -1,12 +1,15 @@
 import uuid
 import asyncio
 import logging
+import wave
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Sequence
 from sqlalchemy.exc import SQLAlchemyError
 from ..config import settings
 from ..database import AsyncSessionLocal
-from ..models import MovieRenderRequest, MovieRenderResponse, Scene
+from ..models import DialogueLine, MovieRenderRequest, MovieRenderResponse, Scene
 from ..models.db_models import Movie as DBMovie
+from ..models.db_models import Scene as DBScene
 from .audio import AudioService
 from .audio_providers import AudioGenerationResult
 from .movie_assembler import (
@@ -22,8 +25,9 @@ from .video_providers import (
     VideoGenerationResult,
     get_video_provider,
 )
+from .voice import VoiceService
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn")
 
 
 class VideoService:
@@ -34,6 +38,7 @@ class VideoService:
         video_provider: Optional[BaseVideoProvider] = None,
         audio_service: Optional[AudioService] = None,
         movie_assembler: Optional[MovieAssembler] = None,
+        voice_service: Optional[VoiceService] = None,
     ):
         self.videos_dir = settings.VIDEOS_DIR
         self.movies_dir = settings.MOVIES_DIR
@@ -44,8 +49,23 @@ class VideoService:
         self.video_provider = (
             video_provider if video_provider is not None else get_video_provider()
         )
+        provider_status = (
+            "placeholder"
+            if self.video_provider.name == "placeholder"
+            else "available"
+            if self.video_provider.is_available()
+            else "unavailable"
+        )
+        logger.info(
+            "Selected video provider=%s provider_status=%s",
+            self.video_provider.name,
+            provider_status,
+        )
         self.audio_service = (
             audio_service if audio_service is not None else AudioService()
+        )
+        self.voice_service = (
+            voice_service if voice_service is not None else VoiceService()
         )
         self.movie_assembler = (
             movie_assembler
@@ -58,24 +78,101 @@ class VideoService:
         request: VideoGenerationRequest,
     ) -> VideoGenerationResult:
         """Delegate one scene-video request to the configured provider."""
-        provider_name = self.video_provider.name
+        provider_name = request.provider or self.video_provider.name
         try:
-            if not self.video_provider.is_available():
-                return VideoGenerationResult(
+            selected_provider = (
+                get_video_provider(request.provider)
+                if request.provider
+                else self.video_provider
+            )
+            provider_name = selected_provider.name
+            logger.info(
+                "[VIDEO SERVICE] selected_provider=%s provider_class=%s "
+                "provider_module=%s scene_id=%s prompt=%r",
+                provider_name,
+                selected_provider.__class__.__qualname__,
+                selected_provider.__class__.__module__,
+                request.scene_id,
+                request.prompt,
+            )
+            provider_available = selected_provider.is_available()
+            provider_status = (
+                "placeholder"
+                if provider_name == "placeholder"
+                else "available"
+                if provider_available
+                else "unavailable"
+            )
+            logger.info(
+                "[VIDEO SERVICE] selected_provider=%s provider_status=%s scene_id=%s",
+                provider_name,
+                provider_status,
+                request.scene_id,
+            )
+            if provider_name == "placeholder":
+                result = VideoGenerationResult(
                     provider=provider_name,
                     status="failed",
                     metadata=request.metadata.copy(),
-                    error=f"Video provider '{provider_name}' is unavailable.",
+                    error=(
+                        "The configured video provider is 'placeholder' and cannot "
+                        "generate real scene videos. Select CogVideoX."
+                    ),
                 )
-
-            result = await self.video_provider.generate_video(request)
-            if not isinstance(result, VideoGenerationResult):
-                result = VideoGenerationResult.model_validate(result)
+            elif not provider_available:
+                result = VideoGenerationResult(
+                    provider=provider_name,
+                    status="failed",
+                    metadata=request.metadata.copy(),
+                    error=selected_provider.get_availability_error()
+                    or f"Video provider '{provider_name}' is unavailable.",
+                )
+            else:
+                logger.info(
+                    "[VIDEO SERVICE] calling provider.generate_video "
+                    "provider=%s scene_id=%s",
+                    provider_name,
+                    request.scene_id,
+                )
+                result = await selected_provider.generate_video(request)
+                if not isinstance(result, VideoGenerationResult):
+                    result = VideoGenerationResult.model_validate(result)
+                if result.status == "placeholder":
+                    result = result.model_copy(
+                        update={
+                            "status": "failed",
+                            "error": result.error
+                            or (
+                                f"Video provider '{provider_name}' returned a "
+                                "placeholder instead of a generated MP4."
+                            ),
+                        }
+                    )
+            result.metadata.setdefault("processed_video_prompt", request.prompt)
+            output_path = result.output_path
+            output_exists = output_path is not None and output_path.is_file()
+            output_size = output_path.stat().st_size if output_exists else None
+            logger.info(
+                "[OUTPUT] provider=%s scene_id=%s status=%s path=%s "
+                "exists=%s size_bytes=%s duration_seconds=%s resolution=%sx%s fps=%s",
+                result.provider,
+                request.scene_id,
+                result.status,
+                output_path,
+                output_exists,
+                output_size,
+                result.duration_seconds,
+                result.width,
+                result.height,
+                result.fps,
+            )
             return result
         except Exception as exc:
             logger.exception(
-                "Video provider '%s' failed to generate scene video",
+                "[VIDEO SERVICE] provider selection/generation failed "
+                "provider=%s scene_id=%s",
                 provider_name,
+                request.scene_id,
             )
             return VideoGenerationResult(
                 provider=provider_name,
@@ -101,6 +198,25 @@ class VideoService:
             "progress": 0,
             "video_url": None,
             "message": "Queued for scene asset validation.",
+            "selected_reference_id": request.selected_reference_id,
+            "selected_reference_url": request.selected_reference_url,
+            "voice_status": (
+                "pending"
+                if request.narration_text
+                or any(scene.dialogues for scene in movie_scenes)
+                else "not_required"
+            ),
+            "audio_status": (
+                "pending"
+                if movie_scenes and self.audio_service.provider.name != "placeholder"
+                else "unavailable"
+                if movie_scenes
+                else "not_required"
+            ),
+            "duration_seconds": sum(
+                scene.duration_seconds for scene in movie_scenes
+            ),
+            "fps": request.fps,
         }
         await self._create_persisted_movie(job_info)
         self._jobs[movie_id] = job_info
@@ -114,6 +230,9 @@ class VideoService:
                 story_id=request.story_id,
                 fps=request.fps,
                 resolution=request.resolution,
+                narration_text=request.narration_text,
+                selected_reference_id=request.selected_reference_id,
+                selected_reference_url=request.selected_reference_url,
             )
         )
         self._render_tasks[movie_id] = task
@@ -239,9 +358,20 @@ class VideoService:
         story_id: Optional[str] = None,
         fps: int = 24,
         resolution: str = "1080p",
+        narration_text: Optional[str] = None,
+        selected_reference_id: Optional[str] = None,
+        selected_reference_url: Optional[str] = None,
     ):
         """Assemble local scene assets into the final movie."""
         movie_scenes = list(scenes or [])
+        logger.info(
+            "[PRODUCTION] movie_id=%s selected_reference_id=%s "
+            "selected_reference_url=%s scene_count=%s",
+            movie_id,
+            selected_reference_id,
+            selected_reference_url,
+            len(movie_scenes),
+        )
         audio_enabled = (
             bool(movie_scenes)
             and self.audio_service.provider.name != "placeholder"
@@ -274,16 +404,88 @@ class VideoService:
 
         await self._update_job(
             movie_id,
+            progress=15,
             message="Scene assets validated; preparing the ordered timeline.",
         )
+        voice_required = bool(narration_text and narration_text.strip()) or any(
+            scene.dialogues for scene in movie_scenes
+        )
+        if voice_required:
+            await self._update_job(
+                movie_id,
+                progress=25,
+                voice_status="generating",
+                message="Scene assets validated; generating dialogue and narration.",
+            )
+            if self.voice_service.provider.name == "placeholder":
+                await self._update_job(
+                    movie_id,
+                    status="failed",
+                    progress=100,
+                    video_url=None,
+                    voice_status="failed",
+                    message=(
+                        "Voice generation failed: the configured voice provider "
+                        "does not create audio files."
+                    ),
+                )
+                return
+            try:
+                await self._generate_movie_voice(
+                    movie_scenes,
+                    story_id=story_id,
+                    narration_text=narration_text,
+                )
+            except Exception as exc:
+                logger.exception("Movie voice generation failed for movie %s", movie_id)
+                await self._update_job(
+                    movie_id,
+                    status="failed",
+                    progress=100,
+                    video_url=None,
+                    voice_status="failed",
+                    message=f"Voice generation failed: {exc}",
+                )
+                return
+            await self._update_job(
+                movie_id,
+                progress=40,
+                voice_status="generated",
+            )
+        else:
+            await self._update_job(movie_id, voice_status="not_required")
+
         if audio_enabled:
             await self._update_job(
                 movie_id,
+                progress=50,
+                audio_status="generating",
                 message="Generating scene audio assets.",
             )
-            await self._generate_movie_scene_audio(movie_id, movie_scenes)
+            try:
+                await self._generate_movie_scene_audio(movie_id, movie_scenes)
+            except Exception as exc:
+                logger.exception(
+                    "Movie scene audio generation failed for movie %s",
+                    movie_id,
+                )
+                await self._update_job(
+                    movie_id,
+                    status="failed",
+                    progress=100,
+                    video_url=None,
+                    audio_status="failed",
+                    message=f"Scene audio generation failed: {exc}",
+                )
+                return
+            await self._update_job(
+                movie_id,
+                progress=75,
+                audio_status="generated",
+            )
         await self._update_job(
             movie_id,
+            progress=85,
             message="Assembling the final movie.",
         )
 
@@ -302,23 +504,32 @@ class VideoService:
                 self.movie_assembler.assemble,
                 assembly_request,
             )
+            logger.info(
+                "Assembled final movie path=%s size_bytes=%s",
+                result.output_path,
+                result.output_path.stat().st_size,
+            )
             media_root = settings.MEDIA_ROOT.resolve()
             relative_output = result.output_path.resolve().relative_to(media_root)
             video_url = f"/generated/{relative_output.as_posix()}"
-            failed_audio = sum(
-                item["audio"]["status"] == "failed"
-                for item in self._movie_audio_results.get(movie_id, [])
+            logger.info(
+                "Movie render HTTP response movie_id=%s video_url=%s",
+                movie_id,
+                video_url,
             )
             await self._update_job(
                 movie_id,
                 status="completed",
                 progress=100,
                 video_url=video_url,
+                duration_seconds=result.duration_seconds,
+                width=result.width,
+                height=result.height,
+                fps=result.fps,
                 message=(
-                    "Movie assembled successfully with scene audio "
-                    "failures; see the movie audio results."
-                    if failed_audio
-                    else "Movie assembled successfully."
+                    "Movie assembled successfully."
+                    if audio_enabled
+                    else "Movie assembled successfully; scene audio is unavailable."
                 ),
             )
         except Exception as exc:
@@ -330,6 +541,131 @@ class VideoService:
                 video_url=None,
                 message=f"Movie assembly failed: {exc}",
             )
+
+    async def _generate_movie_voice(
+        self,
+        scenes: Sequence[Scene],
+        *,
+        story_id: Optional[str],
+        narration_text: Optional[str],
+    ) -> None:
+        if not any(scene.dialogues for scene in scenes) and narration_text:
+            if not scenes:
+                raise RuntimeError("A narration track requires at least one scene.")
+            scenes[0].dialogues.append(
+                DialogueLine(
+                    character_name="Narrator",
+                    text=narration_text.strip(),
+                )
+            )
+
+        for scene in scenes:
+            updated_dialogues = []
+            for index, dialogue in enumerate(scene.dialogues):
+                existing_path = self._resolve_public_voice_path(dialogue.audio_url)
+                if existing_path is not None and self._is_valid_pcm_wav(existing_path):
+                    updated_dialogues.append(dialogue)
+                    continue
+
+                result = await self.voice_service.generate_speech(
+                    character_name=dialogue.character_name,
+                    dialogue_text=dialogue.text,
+                    character_id=f"{scene.scene_number}-{index + 1}",
+                    voice_name=dialogue.character_name,
+                    metadata={
+                        "story_id": story_id,
+                        "scene_number": scene.scene_number,
+                        "dialogue_index": index + 1,
+                    },
+                )
+                output_path = result.output_path
+                if (
+                    result.status != "generated"
+                    or output_path is None
+                    or not output_path.is_file()
+                    or output_path.stat().st_size <= 0
+                ):
+                    detail = result.message or (
+                        "The voice provider returned no validated WAV output."
+                    )
+                    raise RuntimeError(detail)
+                if not self._is_valid_pcm_wav(output_path):
+                    raise RuntimeError(
+                        f"Voice provider returned an invalid WAV file: {output_path}"
+                    )
+
+                audio_url = self._public_voice_url(output_path)
+                updated_dialogues.append(
+                    dialogue.model_copy(update={"audio_url": audio_url})
+                )
+
+            scene.dialogues = updated_dialogues
+            await self._persist_scene_dialogues(scene)
+
+    @staticmethod
+    def _is_valid_pcm_wav(path: Path) -> bool:
+        try:
+            with wave.open(str(path), "rb") as wav_file:
+                return (
+                    wav_file.getnchannels() > 0
+                    and wav_file.getframerate() > 0
+                    and wav_file.getnframes() > 0
+                    and wav_file.getsampwidth() == 2
+                    and wav_file.getcomptype() == "NONE"
+                )
+        except (OSError, wave.Error):
+            return False
+
+    @staticmethod
+    def _resolve_public_voice_path(audio_url: Optional[str]) -> Optional[Path]:
+        if not audio_url or not audio_url.startswith("/generated/voice/"):
+            return None
+        path = (settings.MEDIA_ROOT / audio_url.removeprefix("/generated/")).resolve()
+        try:
+            path.relative_to((settings.MEDIA_ROOT / "voice").resolve())
+        except ValueError:
+            return None
+        return path if path.is_file() else None
+
+    @staticmethod
+    def _public_voice_url(output_path: Path) -> str:
+        resolved_path = output_path.resolve()
+        try:
+            relative_path = resolved_path.relative_to(settings.MEDIA_ROOT.resolve())
+        except ValueError as exc:
+            raise RuntimeError(
+                "Generated voice audio is outside the public media directory."
+            ) from exc
+        if not relative_path.parts or relative_path.parts[0] != "voice":
+            raise RuntimeError(
+                "Generated voice audio must be stored under generated/voice."
+            )
+        return f"/generated/{relative_path.as_posix()}"
+
+    async def _persist_scene_dialogues(self, scene: Scene) -> None:
+        if scene.id is None:
+            return
+        try:
+            async with AsyncSessionLocal() as db:
+                stored_scene = await db.get(DBScene, scene.id)
+                if stored_scene is None:
+                    raise RuntimeError(
+                        f"Scene {scene.scene_number} disappeared before voice audio could be saved."
+                    )
+                stored_scene.dialogues = [
+                    dialogue.model_dump(exclude_none=True)
+                    for dialogue in scene.dialogues
+                ]
+                await db.commit()
+        except SQLAlchemyError as exc:
+            logger.exception(
+                "Could not persist generated voice tracks for scene %s",
+                scene.scene_number,
+            )
+            raise RuntimeError(
+                f"Generated voice tracks for scene {scene.scene_number} "
+                "could not be saved."
+            ) from exc
 
     def _build_assembly_request(
         self,
@@ -350,6 +686,11 @@ class VideoService:
         }
         assembly_scenes = []
         for scene in scenes:
+            if not scene.video_url:
+                raise MovieAssemblyError(
+                    f"Scene {scene.scene_number} has no generated video clip. "
+                    "Storyboard images are previews and cannot be used as movie content."
+                )
             voice_tracks = [
                 MovieAudioAsset(path=dialogue.audio_url)
                 for dialogue in scene.dialogues
@@ -375,7 +716,6 @@ class VideoService:
                     scene_number=scene.scene_number,
                     duration_seconds=scene.duration_seconds,
                     video_path=scene.video_url,
-                    image_path=scene.image_url,
                     voice_tracks=voice_tracks,
                     ambience_tracks=ambience_tracks,
                     sound_effect_tracks=sound_effect_tracks,
@@ -427,3 +767,18 @@ class VideoService:
                     "audio": result.model_dump(mode="json"),
                 }
             )
+            if result.status != "generated":
+                raise RuntimeError(
+                    result.error
+                    or "The audio provider returned no generated media."
+                )
+            output_path = result.output_path
+            if (
+                output_path is None
+                or not output_path.is_file()
+                or output_path.stat().st_size <= 0
+                or not self._is_valid_pcm_wav(output_path)
+            ):
+                raise RuntimeError(
+                    f"Scene {scene.scene_number} audio output is missing or invalid."
+                )

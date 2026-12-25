@@ -5,6 +5,7 @@ from app.models import Scene
 from app.services.image_providers import (
     BaseImageProvider,
     InvalidImageProviderError,
+    OnnxDirectMLImageProvider,
     PlaceholderImageProvider,
     get_image_provider,
     list_image_providers,
@@ -30,13 +31,7 @@ def test_image_provider_interface_and_default_registry():
     provider = get_image_provider()
 
     assert isinstance(provider, BaseImageProvider)
-    assert isinstance(provider, PlaceholderImageProvider)
-    assert provider.is_available() is True
-    assert provider.get_status() == {
-        "provider": "placeholder",
-        "available": True,
-        "status": "available",
-    }
+    assert isinstance(provider, OnnxDirectMLImageProvider)
     assert "placeholder" in list_image_providers()
 
 

@@ -181,92 +181,32 @@ class RuleBasedStoryProvider(BaseStoryLLMProvider):
         duration_minutes: int,
         genre: str,
     ) -> List[Dict[str, Any]]:
-        """Generate structured film scenes complete with sluglines, camera movements, and dialogues."""
-        lead_char = characters[0]["name"] if characters else "Protagonist"
-        second_char = characters[1]["name"] if len(characters) > 1 else "Advisor"
-
-        scenes = [
-            {
-                "scene_number": 1,
-                "heading": "EXT. CITY HORIZON - DAWN",
-                "location": "City Skyline",
-                "time_of_day": "DAWN",
-                "mood": "Mysterious & Contemplative",
-                "lighting": "Volumetric morning haze with sharp golden highlights catching reflective towers",
-                "action_description": (
-                    f"Thick fog drifts between towering metallic spires. {lead_char} stands upon an observation "
-                    f"ledge, examining a handheld scanner that pulses with a rhythmic, encrypted frequency."
-                ),
-                "visual_prompt": (
-                    "Cinematic drone shot of futuristic neo-city skyline at sunrise, volumetric morning haze, "
-                    "raytracing reflections on glass spires, anamorphic lens, ultra-realistic 8k masterpiece"
-                ),
-                "camera_movement": "Slow forward tracking shot",
-                "duration_seconds": 6,
-                "dialogues": [
-                    {
-                        "character_name": lead_char,
-                        "text": "Every signal has an origin. We just have to follow it to where it leads.",
-                    }
-                ],
-            },
-            {
-                "scene_number": 2,
-                "heading": "INT. RESEARCH FACILITY - CONTINUOUS",
-                "location": "Subterranean Laboratory",
-                "time_of_day": "CONTINUOUS",
-                "mood": "Tense & Technical",
-                "lighting": "Cool cyan and cobalt blue holographic displays illuminating dark brushed-steel workstations",
-                "action_description": (
-                    f"{second_char} isolates the incoming signal on a spherical holographic console. The waveform "
-                    f"shifts, echoing harmonic patterns that defy conventional physics."
-                ),
-                "visual_prompt": (
-                    "Atmospheric sci-fi laboratory interior with floating translucent cyan data streams, cinematic "
-                    "depth of field, moody shadows, anamorphic horizontal lens flare, photorealistic render"
-                ),
-                "camera_movement": "Pan left to medium two-shot",
-                "duration_seconds": 7,
-                "dialogues": [
-                    {
-                        "character_name": second_char,
-                        "text": f"Be careful, {lead_char.split()[0]}. Once this frequency opens, there is no shutting the gate.",
-                    },
-                    {
-                        "character_name": lead_char,
-                        "text": "Then let's find out what's waiting on the other side.",
-                    },
-                ],
-            },
-            {
-                "scene_number": 3,
-                "heading": "EXT. MONOLITH SITE - DUSK",
-                "location": "Ancient Desert Valley",
-                "time_of_day": "DUSK",
-                "mood": "Awe-inspiring & Climactic",
-                "lighting": "Deep amber sunset casting elongated shadows, accented by pulsating crystalline glow",
-                "action_description": (
-                    f"{lead_char} arrives before the colossal obsidian monolith. As their hand nears the surface, "
-                    f"the structure resonates with deep infrasound, bathing the valley in golden luminescence."
-                ),
-                "visual_prompt": (
-                    "Epic wide shot of a pulsing ancient obsidian monolith in an open desert canyon during golden hour, "
-                    "majestic scale, shimmering energy rings, cinematic masterpiece, 70mm IMAX composition"
-                ),
-                "camera_movement": "High crane tilt down and slow push-in",
-                "duration_seconds": 8,
-                "dialogues": [
-                    {
-                        "character_name": lead_char,
-                        "text": "It isn't a weapon after all... it's an invitation.",
-                    }
-                ],
-            },
+        """Create several camera treatments of the supplied premise without inventing a plot."""
+        premise = prompt.strip()
+        shot_directions = [
+            ("ESTABLISHING", "Wide establishing shot", "Slow forward tracking shot"),
+            ("ACTION", "Medium shot", "Smooth lateral tracking shot"),
+            ("DETAIL", "Close-up shot", "Gentle push-in"),
         ]
-        weather_by_scene = ["Light mist", "No precipitation", "Dry wind"]
-        shot_type_by_scene = ["Wide establishing shot", "Medium two-shot", "Slow push-in"]
-        for index, scene in enumerate(scenes):
-            scene["weather"] = weather_by_scene[index]
-            scene["shot_type"] = shot_type_by_scene[index]
+        scenes = []
+        for scene_number, (label, shot_type, camera_movement) in enumerate(
+            shot_directions,
+            start=1,
+        ):
+            scene = {
+                "scene_number": scene_number,
+                "heading": f"SCENE {scene_number:02d} - {label}",
+                "location": "Setting described in the premise",
+                "time_of_day": "As described in the premise",
+                "mood": self._derive_tone(genre),
+                "lighting": "Natural, scene-appropriate lighting",
+                "action_description": premise,
+                "visual_prompt": "",
+                "camera_movement": camera_movement,
+                "duration_seconds": 6 + scene_number,
+                "dialogues": [],
+                "shot_type": shot_type,
+            }
             scene["visual_prompt"] = build_scene_visual_prompt(scene, characters)
+            scenes.append(scene)
         return scenes

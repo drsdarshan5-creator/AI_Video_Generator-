@@ -8,6 +8,7 @@ from app.routes import providers as providers_route
 from app.routes import scenes as scenes_route
 from app.services.audio_providers import AudioGenerationResult
 from app.services.video import VideoService
+from app.services.movie_assembler import MovieAssemblyError
 from app.services.video_providers import (
     BaseVideoProvider,
     VideoGenerationRequest,
@@ -64,11 +65,13 @@ class GeneratedVideoProvider(BaseVideoProvider):
 
     def __init__(self, output_path):
         self.output_path = output_path
+        self.request = None
 
     def is_available(self):
         return True
 
     async def generate_video(self, request):
+        self.request = request
         return VideoGenerationResult(
             provider=self.name,
             status="generated",
@@ -137,14 +140,53 @@ async def test_scene_video_route_returns_generated_media_url_and_persists_refere
             story_id="frontend-story",
             prompt="A cinematic harbor at night.",
             duration_seconds=5,
+            metadata={"original_user_prompt": "A harbor signal flashes at night."},
         ),
         db,
     )
 
     assert response["status"] == "generated"
     assert response["video_url"] == "/generated/videos/scene.mp4"
+    assert response["metadata"]["original_user_prompt"] == (
+        "A harbor signal flashes at night."
+    )
+    assert response["metadata"]["processed_video_prompt"] == (
+        "A cinematic harbor at night."
+    )
     assert db_scene.video_url == response["video_url"]
     assert db.committed
+    assert service.video_provider.request.prompt == "A cinematic harbor at night."
+
+
+def test_movie_service_rejects_storyboard_only_and_ignores_storyboard_fallback():
+    service = VideoService(video_provider=GeneratedVideoProvider(None))
+    image_only_scene = make_scene(image_url="/generated/images/scene.png")
+
+    with pytest.raises(MovieAssemblyError, match="Storyboard images are previews"):
+        service._build_assembly_request(
+            movie_id="movie-image-only",
+            story_id="frontend-story",
+            title="Preview must not become a movie",
+            scenes=[image_only_scene],
+            fps=24,
+            resolution="720p",
+        )
+
+    scene_with_both_assets = make_scene(
+        image_url="/generated/images/scene.png",
+        video_url="/generated/videos/scene.mp4",
+    )
+    assembly_request = service._build_assembly_request(
+        movie_id="movie-video",
+        story_id="frontend-story",
+        title="Generated video movie",
+        scenes=[scene_with_both_assets],
+        fps=24,
+        resolution="720p",
+    )
+
+    assert assembly_request.scenes[0].video_path == "/generated/videos/scene.mp4"
+    assert assembly_request.scenes[0].image_path is None
 
 
 @pytest.mark.anyio

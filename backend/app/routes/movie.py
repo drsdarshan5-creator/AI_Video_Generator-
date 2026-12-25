@@ -11,6 +11,7 @@ from ..models import MovieRenderRequest, MovieRenderResponse, Scene
 from ..models.db_models import Scene as DBScene
 from ..models.db_models import Story as DBStory
 from ..services.video import VideoService
+from ..services.orchestration.movie_orchestrator import movie_orchestrator
 
 router = APIRouter()
 video_service = VideoService()
@@ -73,10 +74,16 @@ async def render_movie(
                 for scene in _SCENES_STORE
                 if scene.story_id == request.story_id
             ]
-        response = await video_service.start_movie_render(request, scenes=scenes)
+        response = await movie_orchestrator.start_movie_render(
+            request,
+            scenes,
+            video_service,
+        )
         return response
     except HTTPException:
         raise
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as e:
         logger.exception("Failed to start movie rendering for story %s", request.story_id)
         raise HTTPException(

@@ -52,12 +52,12 @@ async function request(path, options = {}, fallbackMessage = 'The request could 
     if (error.name === 'AbortError' && !timedOut) throw error;
     if (timedOut) {
       throw new ApiError(
-        'The request timed out. The provider may still be processing; check its status before retrying.',
+        'This is taking longer than expected. Your completed work is safe; please try again.',
         { detail: fallbackMessage },
       );
     }
     throw new ApiError(
-      'CineAI could not reach the backend. Check that the API is running and try again.',
+      'CineAI could not complete that request. Please try again.',
       { detail: error.message },
     );
   } finally {
@@ -97,7 +97,7 @@ function jsonOptions(body, signal) {
 }
 
 export function getErrorDetails(error) {
-  if (!import.meta.env.DEV || !error) return null;
+  if (!error) return null;
   return error.detail ? String(error.detail) : error.message;
 }
 
@@ -111,13 +111,14 @@ export function resolveMediaUrl(path) {
   return path.startsWith('/') ? path : `/${path}`;
 }
 
-export async function analyzeStory(prompt, genre = 'Cinematic Drama', targetDuration = 1, signal) {
+export async function analyzeStory(prompt, genre = 'Cinematic Drama', targetDuration = 1, signal, provider) {
   return request(
     '/story/analyze',
     { ...jsonOptions({
       prompt,
       genre: genre || 'Cinematic Drama',
       target_duration_minutes: targetDuration,
+      provider: provider || undefined,
     }, signal), timeoutMs: REQUEST_TIMEOUT_MS.story },
     'Story analysis failed. Review the story text and try again.',
   );
@@ -149,21 +150,40 @@ export async function getConfiguredProviders(signal) {
   );
 }
 
-export async function generateVoicePreview(characterId, text, signal) {
+export async function getProviderCatalog(signal) {
   return request(
-    `/characters/${encodeURIComponent(characterId)}/voice?text=${encodeURIComponent(text)}`,
+    '/providers/status',
+    { signal, timeoutMs: REQUEST_TIMEOUT_MS.default },
+    'Provider readiness could not be checked.',
+  );
+}
+
+export async function generateMovieReferences(options, signal) {
+  return request(
+    '/references/generate',
+    { ...jsonOptions(options, signal), timeoutMs: REQUEST_TIMEOUT_MS.image * 3 },
+    'Visual references could not be generated.',
+  );
+}
+
+export async function generateVoicePreview(characterId, text, signal, provider) {
+  const query = new URLSearchParams({ text });
+  if (provider) query.set('provider', provider);
+  return request(
+    `/characters/${encodeURIComponent(characterId)}/voice?${query}`,
     { method: 'POST', signal, timeoutMs: REQUEST_TIMEOUT_MS.voice },
     'Voice preview generation failed. Check the configured voice provider.',
   );
 }
 
-export async function generateStoryboard(sceneNumber, storyId, promptOverride, signal) {
+export async function generateStoryboard(sceneNumber, storyId, promptOverride, signal, provider) {
   return request(
     '/scenes/storyboard',
     { ...jsonOptions({
       scene_number: sceneNumber,
       story_id: storyId,
       prompt_override: promptOverride || null,
+      provider: provider || undefined,
     }, signal), timeoutMs: REQUEST_TIMEOUT_MS.image },
     `Storyboard generation failed for scene ${sceneNumber}.`,
   );
@@ -182,7 +202,30 @@ export async function generateSceneAudio(sceneNumber, options, signal) {
   );
 }
 
+export async function saveCharacter(character, signal) {
+  return request(
+    '/characters',
+    { ...jsonOptions(character, signal), timeoutMs: REQUEST_TIMEOUT_MS.default },
+    'Your character changes could not be saved. Please try again.',
+  );
+}
+
+export async function saveScene(scene, signal) {
+  return request(
+    '/scenes',
+    { ...jsonOptions(scene, signal), timeoutMs: REQUEST_TIMEOUT_MS.default },
+    'Your scene changes could not be saved. Please try again.',
+  );
+}
+
 export async function generateSceneVideo(sceneNumber, payload, signal) {
+  const endpoint = `${API_BASE}/scenes/${sceneNumber}/video`;
+  console.info('[FRONTEND] scene video API request', {
+    endpoint,
+    scene_id: payload.scene_id,
+    prompt: payload.prompt,
+    provider: payload.provider,
+  });
   return request(
     `/scenes/${sceneNumber}/video`,
     { ...jsonOptions(payload, signal), timeoutMs: REQUEST_TIMEOUT_MS.video },
@@ -190,10 +233,29 @@ export async function generateSceneVideo(sceneNumber, payload, signal) {
   );
 }
 
-export async function renderMovie({ storyId, title, fps, resolution }, signal) {
+export async function renderMovie({
+  storyId,
+  title,
+  fps,
+  resolution,
+  narrationText,
+  selectedReferenceId,
+  selectedReferenceUrl,
+}, signal) {
   return request(
     '/movie/render',
-    { ...jsonOptions({ story_id: storyId, title, fps, resolution }, signal), timeoutMs: REQUEST_TIMEOUT_MS.default },
+    {
+      ...jsonOptions({
+        story_id: storyId,
+        title,
+        fps,
+        resolution,
+        narration_text: narrationText || undefined,
+        selected_reference_id: selectedReferenceId || undefined,
+        selected_reference_url: selectedReferenceUrl || undefined,
+      }, signal),
+      timeoutMs: REQUEST_TIMEOUT_MS.default,
+    },
     'Movie rendering could not be started. Check the story assets and try again.',
   );
 }

@@ -11,6 +11,7 @@ from ..config import settings
 from ..models import Character, DialogueLine
 from ..models.db_models import Character as DBCharacter, Scene as DBScene
 from ..services.voice import VoiceService
+from ..services.orchestration.provider_router import resolve_provider
 from ..services.cinematic_intelligence import (
     CinematicMetadataError,
     build_character_visual_prompt,
@@ -163,6 +164,7 @@ async def create_character(
 async def test_character_voice(
     character_id: str,
     text: str = "This is a voice preview for testing.",
+    provider: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
 ):
     """Generate sample voice audio preview for a character."""
@@ -199,7 +201,12 @@ async def test_character_voice(
 
     char_name = character.name if character else "Narrator"
 
-    result = await voice_service.generate_speech(
+    selected_voice_service = (
+        voice_service
+        if provider is None
+        else VoiceService(provider=resolve_provider("voice", provider))
+    )
+    result = await selected_voice_service.generate_speech(
         character_name=char_name,
         dialogue_text=text,
         character_id=character.id if character else None,

@@ -11,6 +11,7 @@ from app.services.video_providers import (
     get_video_provider,
     list_video_providers,
 )
+from app.services import video as video_service_module
 
 
 def make_request(**overrides):
@@ -29,10 +30,9 @@ def make_request(**overrides):
     return VideoGenerationRequest(**values)
 
 
-def test_placeholder_provider_is_registered_and_defaulted():
+def test_placeholder_provider_is_registered_and_can_be_selected():
     assert "placeholder" in list_video_providers()
-    assert settings.VIDEO_PROVIDER == "placeholder"
-    assert isinstance(get_video_provider(), PlaceholderVideoProvider)
+    assert isinstance(get_video_provider("placeholder"), PlaceholderVideoProvider)
     assert get_video_provider("placeholder").name == "placeholder"
 
 
@@ -64,23 +64,57 @@ async def test_placeholder_returns_structured_result_without_creating_video(tmp_
     assert list(tmp_path.iterdir()) == []
 
 
-def test_video_service_resolves_the_configured_placeholder():
+def test_video_service_resolves_the_configured_provider():
     service = VideoService()
 
-    assert isinstance(service.video_provider, PlaceholderVideoProvider)
+    assert service.video_provider.name == settings.VIDEO_PROVIDER
 
 
 @pytest.mark.anyio
-async def test_video_service_delegates_to_placeholder_provider():
-    service = VideoService()
+async def test_video_service_fails_loudly_when_placeholder_is_configured():
+    service = VideoService(video_provider=PlaceholderVideoProvider())
     request = make_request()
 
     result = await service.generate_scene_video(request)
 
     assert result.provider == "placeholder"
-    assert result.status == "placeholder"
-    assert result.metadata == request.metadata
-    assert result.error == "Video generation provider is not configured."
+    assert result.status == "failed"
+    assert result.metadata == {
+        **request.metadata,
+        "processed_video_prompt": request.prompt,
+    }
+    assert "Select CogVideoX" in result.error
+
+
+@pytest.mark.anyio
+async def test_explicit_request_provider_overrides_service_default(monkeypatch):
+    class ExplicitCogVideoXProvider(BaseVideoProvider):
+        name = "cogvideox"
+
+        def is_available(self):
+            return True
+
+        async def generate_video(self, request):
+            return VideoGenerationResult(
+                provider=self.name,
+                status="generated",
+                metadata={"prompt": request.prompt},
+            )
+
+    selected_provider = ExplicitCogVideoXProvider()
+    monkeypatch.setattr(
+        video_service_module,
+        "get_video_provider",
+        lambda provider_name: selected_provider,
+    )
+    service = VideoService(video_provider=PlaceholderVideoProvider())
+
+    result = await service.generate_scene_video(
+        make_request(provider="cogvideox")
+    )
+
+    assert result.provider == "cogvideox"
+    assert result.status == "generated"
 
 
 class UnavailableVideoProvider(BaseVideoProvider):

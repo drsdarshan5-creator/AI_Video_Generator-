@@ -1,0 +1,3 @@
+# Install with --no-deps after backend/requirements.txt. Piper's upstream
+# onnxruntime dependency is supplied by onnxruntime-directml on Windows.
+piper-tts>=1.3.0,<2

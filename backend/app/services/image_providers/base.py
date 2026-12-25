@@ -50,6 +50,10 @@ class BaseImageProvider(ABC):
             "status": "available" if self.is_available() else "unavailable",
         }
 
+    def get_availability_error(self) -> Optional[str]:
+        """Return a concise reason when local image generation is unavailable."""
+        return None
+
     @abstractmethod
     async def generate_image(
         self,

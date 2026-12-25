@@ -13,6 +13,7 @@ class VideoGenerationRequest(BaseModel):
 
     scene_id: Optional[str] = None
     story_id: Optional[str] = None
+    provider: Optional[str] = None
     prompt: str = Field(..., min_length=1)
     image_path: Optional[Path] = None
     image_url: Optional[str] = None
@@ -30,6 +31,16 @@ class VideoGenerationRequest(BaseModel):
         if not value or not value.strip():
             raise ValueError("Video prompt cannot be blank.")
         return value.strip()
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip().lower()
+        if not normalized:
+            raise ValueError("Video provider cannot be blank.")
+        return normalized
 
 
 class VideoGenerationResult(BaseModel):
@@ -70,6 +81,10 @@ class BaseVideoProvider(ABC):
     @abstractmethod
     def is_available(self) -> bool:
         """Return whether this provider can handle a request."""
+
+    def get_availability_error(self) -> Optional[str]:
+        """Return a diagnostic when the provider cannot handle a request."""
+        return None
 
     def get_status(self) -> Dict[str, Any]:
         available = self.is_available()

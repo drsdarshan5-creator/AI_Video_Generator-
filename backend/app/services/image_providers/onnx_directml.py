@@ -245,8 +245,30 @@ class OnnxDirectMLImageProvider(BaseImageProvider):
             self.width == 512
             and self.height == 512
             and self._runtime_installed()
+            and self._directml_available()
             and not self._missing_model_files()
         )
+
+    def _directml_available(self) -> bool:
+        try:
+            self._load_runtime()
+        except ImageProviderError:
+            return False
+        return True
+
+    def get_availability_error(self) -> Optional[str]:
+        if (self.width, self.height) != (512, 512):
+            return "Stable Diffusion 1.5 ONNX requires 512x512 output dimensions."
+        if not self._runtime_installed():
+            return "ONNX Runtime is not installed in the active backend environment."
+        try:
+            self._load_runtime()
+        except ImageProviderError as exc:
+            return str(exc)
+        missing = self._missing_model_files()
+        if missing:
+            return "Required ONNX model files are missing: " + ", ".join(missing)
+        return None
 
     def _load_runtime(self) -> Any:
         try:
@@ -363,6 +385,7 @@ class OnnxDirectMLImageProvider(BaseImageProvider):
         metadata: Dict[str, Any],
     ) -> ImageGenerationResult:
         sessions: List[Any] = []
+        file_path: Optional[Path] = None
         started = time.perf_counter()
         try:
             if (self.width, self.height) != (512, 512):
@@ -379,8 +402,23 @@ class OnnxDirectMLImageProvider(BaseImageProvider):
             if seed < 0:
                 raise ImageProviderError("IMAGE_SEED must be a non-negative integer.")
 
+            logger.info(
+                "[ONNX IMAGE] initialization status=starting model_path=%s "
+                "device=DmlExecutionProvider",
+                self.model_dir,
+            )
             runtime = self._load_runtime()
+            logger.info(
+                "[ONNX IMAGE] initialization status=ready providers=%s",
+                runtime.get_available_providers(),
+            )
             sessions = self._create_sessions(runtime)
+            logger.info(
+                "[ONNX IMAGE] generation started scene=%s seed=%s prompt=%r",
+                metadata.get("scene_number", "unknown"),
+                seed,
+                prompt,
+            )
             pixels, timings = self._run_core(prompt, seed, sessions)
 
             scene_number = metadata.get("scene_number", "frame")
@@ -390,6 +428,9 @@ class OnnxDirectMLImageProvider(BaseImageProvider):
             file_path = self.output_dir / file_name
             self.output_dir.mkdir(parents=True, exist_ok=True)
             Image.fromarray(pixels).save(file_path, format="PNG")
+            with Image.open(file_path) as saved_image:
+                saved_image.verify()
+            file_size = file_path.stat().st_size
 
             result_metadata = dict(metadata)
             result_metadata.update(
@@ -402,6 +443,18 @@ class OnnxDirectMLImageProvider(BaseImageProvider):
                     "generation_seconds": time.perf_counter() - started,
                 }
             )
+            result_metadata["file_size_bytes"] = file_size
+            logger.info(
+                "[OUTPUT] provider=%s path=%s exists=%s size_bytes=%s "
+                "resolution=%sx%s seed=%s",
+                self.provider_name,
+                file_path,
+                file_path.is_file(),
+                file_size,
+                self.width,
+                self.height,
+                seed,
+            )
             return ImageGenerationResult(
                 image_path=str(file_path),
                 image_url=f"/generated/images/{file_name}",
@@ -410,6 +463,16 @@ class OnnxDirectMLImageProvider(BaseImageProvider):
                 prompt_used=prompt,
                 metadata=result_metadata,
             )
+        except Exception:
+            if file_path is not None and file_path.exists():
+                try:
+                    file_path.unlink()
+                except OSError:
+                    logger.exception(
+                        "Could not remove invalid generated image %s",
+                        file_path,
+                    )
+            raise
         finally:
             sessions.clear()
             del sessions

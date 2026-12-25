@@ -28,11 +28,11 @@ def test_placeholder_provider_can_initialize():
     assert provider.is_available()
 
 
-def test_registry_contains_placeholder_and_default_is_placeholder():
+def test_registry_defaults_to_real_piper_provider():
     assert "placeholder" in list_voice_providers()
     assert "piper_onnx" in list_voice_providers()
-    assert settings.VOICE_PROVIDER == "placeholder"
-    assert isinstance(get_voice_provider(), PlaceholderVoiceProvider)
+    assert settings.VOICE_PROVIDER == "piper_onnx"
+    assert isinstance(get_voice_provider(), PiperONNXVoiceProvider)
     assert isinstance(get_voice_provider("piper_onnx"), PiperONNXVoiceProvider)
 
 
@@ -45,7 +45,7 @@ def test_unknown_provider_raises_application_error():
 async def test_voice_service_returns_placeholder_without_creating_audio(tmp_path):
     output_path = tmp_path / "speech.wav"
 
-    result = await VoiceService().generate_speech(
+    result = await VoiceService(PlaceholderVoiceProvider()).generate_speech(
         character_name="Mara",
         dialogue_text="A short line of dialogue.",
         character_id="mara-1",

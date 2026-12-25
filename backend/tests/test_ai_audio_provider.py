@@ -55,7 +55,7 @@ def test_ai_audio_provider_is_registered_and_implements_interface():
     assert isinstance(provider, BaseAudioProvider)
     assert isinstance(provider, AIAudioProvider)
     assert {"placeholder", "local_audio", "ai_audio"} <= set(list_audio_providers())
-    assert settings.AUDIO_PROVIDER == "placeholder"
+    assert settings.AUDIO_PROVIDER == "ai_audio"
 
 
 def test_importing_ai_audio_provider_does_not_load_ml_runtime():
@@ -69,7 +69,7 @@ def test_importing_ai_audio_provider_does_not_load_ml_runtime():
 def test_ai_audio_settings_have_bounded_safe_defaults():
     assert settings.AI_AUDIO_MODEL_ID == "cvssp/audioldm2"
     assert settings.AI_AUDIO_DEVICE == "cuda"
-    assert settings.AI_AUDIO_MAX_DURATION_SECONDS == 5.0
+    assert settings.AI_AUDIO_MAX_DURATION_SECONDS == 10.0
     assert settings.AI_AUDIO_STEPS == 20
     assert settings.AI_AUDIO_TIMEOUT_SECONDS >= 30
 

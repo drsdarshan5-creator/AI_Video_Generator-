@@ -99,9 +99,10 @@ async def test_analyze_story_endpoint_and_postgres_persistence():
         assert first_scene["mood"]
         assert first_scene["lighting"]
         assert first_scene["action_description"]
+        assert payload["prompt"] in first_scene["action_description"]
         assert first_scene["visual_prompt"]
         assert first_scene["camera_movement"]
-        assert len(first_scene["dialogues"]) > 0
+        assert first_scene["dialogues"] == []
 
         # Verify PostgreSQL database persistence directly
         async with AsyncSessionLocal() as session:

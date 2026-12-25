@@ -49,7 +49,26 @@ def test_cogvideox_provider_is_registered_and_implements_interface():
     assert "cogvideox" in list_video_providers()
     assert isinstance(get_video_provider("cogvideox"), CogVideoXVideoProvider)
     assert issubclass(CogVideoXVideoProvider, BaseVideoProvider)
-    assert Settings(_env_file=None).VIDEO_PROVIDER == "placeholder"
+    assert Settings(_env_file=None).VIDEO_PROVIDER == "cogvideox"
+
+
+def test_example_environment_selects_real_scene_video_provider():
+    config = Settings(_env_file=BASE_DIR / "backend" / ".env.example")
+
+    assert config.VIDEO_PROVIDER == "cogvideox"
+
+
+def test_default_cogvideox_configuration_matches_the_working_profile():
+    config = Settings(_env_file=None)
+
+    assert config.COGVIDEOX_MODEL_ID == "zai-org/CogVideoX-2b"
+    assert config.COGVIDEOX_DTYPE == "float16"
+    assert config.COGVIDEOX_SCHEDULER == "dpm"
+    assert config.COGVIDEOX_FRAMES == 16
+    assert config.COGVIDEOX_FPS == 8
+    assert config.COGVIDEOX_STEPS == 18
+    assert config.COGVIDEOX_CPU_OFFLOAD == "hybrid"
+    assert (config.COGVIDEOX_WIDTH, config.COGVIDEOX_HEIGHT) == (720, 480)
 
 
 def test_importing_provider_does_not_load_ml_runtime():
@@ -185,6 +204,23 @@ async def test_missing_isolated_runtime_is_unavailable(tmp_path):
         await provider.generate_video(make_request())
 
 
+@pytest.mark.anyio
+async def test_video_service_reports_missing_cogvideox_runtime_path(tmp_path):
+    missing_runtime = tmp_path / "missing-python.exe"
+    provider = CogVideoXVideoProvider(
+        make_settings(tmp_path, COGVIDEOX_PYTHON_PATH=missing_runtime)
+    )
+
+    result = await VideoService(video_provider=provider).generate_scene_video(
+        make_request()
+    )
+
+    assert result.status == "failed"
+    assert result.error == (
+        f"CogVideoX isolated runtime executable not found: {missing_runtime}"
+    )
+
+
 class SuccessfulWorker:
     returncode = 0
 
@@ -196,7 +232,7 @@ class SuccessfulWorker:
             "result": {
                 "width": 720,
                 "height": 480,
-                "frames": 8,
+                "frames": payload["frames"],
                 "fps": 8,
                 "inference_time_seconds": 20.0,
                 "device": "cuda:0",
@@ -228,17 +264,19 @@ async def test_provider_returns_structured_video_metadata(tmp_path, monkeypatch)
     assert result.width == 720
     assert result.height == 480
     assert result.fps == 8
-    assert result.duration_seconds == 1
+    assert result.duration_seconds == (
+        provider.config.COGVIDEOX_FRAMES / provider.config.COGVIDEOX_FPS
+    )
     assert result.format == "mp4"
     assert result.runtime_provider == "cuda"
     assert result.inference_time_seconds == 20
     assert result.metadata["model_revision"] == settings.COGVIDEOX_MODEL_REVISION
-    assert result.metadata["frames"] == 8
-    assert result.metadata["inference_steps"] == 2
+    assert result.metadata["frames"] == provider.config.COGVIDEOX_FRAMES
+    assert result.metadata["inference_steps"] == provider.config.COGVIDEOX_STEPS
     assert result.metadata["seed"] == 42
     assert result.metadata["device"] == "cuda:0"
     assert result.metadata["dtype"] == "float16"
-    assert result.metadata["cpu_offload"] == "sequential"
+    assert result.metadata["cpu_offload"] == provider.config.COGVIDEOX_CPU_OFFLOAD
     assert result.metadata["source"] == "test"
     spawn.assert_awaited_once()
 

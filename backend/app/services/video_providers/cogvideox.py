@@ -16,7 +16,7 @@ from .base import (
     VideoGenerationResult,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn")
 
 
 class CogVideoXVideoProvider(BaseVideoProvider):
@@ -44,6 +44,15 @@ class CogVideoXVideoProvider(BaseVideoProvider):
             else None
         )
         self._warm_process: Optional[asyncio.subprocess.Process] = None
+        logger.info(
+            "[COGVIDEOX] initialization status=%s python=%s worker=%s "
+            "model_id=%s model_path=%s device=cuda:0",
+            "available" if self.is_available() else "unavailable",
+            self.python_path,
+            self.worker_path,
+            self.config.COGVIDEOX_MODEL_ID,
+            self.model_path or "<model id/cache>",
+        )
 
     @staticmethod
     def _resolve_path(path: Path) -> Path:
@@ -54,7 +63,14 @@ class CogVideoXVideoProvider(BaseVideoProvider):
 
     def is_available(self) -> bool:
         """Check only the isolated interpreter and worker, never load ML modules."""
-        return self.python_path.is_file() and self.worker_path.is_file()
+        return self.get_availability_error() is None
+
+    def get_availability_error(self) -> Optional[str]:
+        if not self.python_path.is_file():
+            return f"CogVideoX isolated runtime executable not found: {self.python_path}"
+        if not self.worker_path.is_file():
+            return f"CogVideoX worker script not found: {self.worker_path}"
+        return None
 
     def _generation_parameters(
         self,
@@ -341,6 +357,14 @@ class CogVideoXVideoProvider(BaseVideoProvider):
                 )
             output_path.parent.mkdir(parents=True, exist_ok=True)
         payload["output_path"] = str(output_path)
+        logger.info(
+            "[COGVIDEOX] generation started scene_id=%s prompt=%r "
+            "model_path=%s device=cuda:0 output_path=%s",
+            request.scene_id,
+            request.prompt,
+            payload["model_path"] or payload["model_id"],
+            output_path,
+        )
 
         try:
             async with self._generation_lock:
@@ -382,6 +406,20 @@ class CogVideoXVideoProvider(BaseVideoProvider):
                     "gpu_peak_reserved_bytes": generated["gpu_peak_reserved_bytes"],
                     "file_size_bytes": output_path.stat().st_size,
                 }
+            )
+            logger.info(
+                "[COGVIDEOX] generation completed scene_id=%s device=%s "
+                "output_path=%s file_exists=%s file_size_bytes=%s "
+                "duration_seconds=%s resolution=%sx%s fps=%s",
+                request.scene_id,
+                generated["device"],
+                output_path,
+                output_path.is_file(),
+                output_path.stat().st_size,
+                frames / fps,
+                generated["width"],
+                generated["height"],
+                fps,
             )
             return VideoGenerationResult(
                 provider=self.name,

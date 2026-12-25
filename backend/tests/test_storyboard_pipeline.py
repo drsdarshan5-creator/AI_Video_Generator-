@@ -4,6 +4,7 @@ from httpx import ASGITransport, AsyncClient
 from app.database import init_db
 from app.main import app
 from app.models import Character, DialogueLine, Scene
+from app.services.image_providers import PlaceholderImageProvider
 from app.services.storyboard import (
     StoryboardGenerationError,
     StoryboardService,
@@ -41,6 +42,15 @@ def make_scene(scene_number=1, action=None, speaker="Mara"):
             DialogueLine(character_name=speaker, text="The signal is changing.")
         ],
     )
+
+
+@pytest.fixture
+def placeholder_storyboard_service(monkeypatch):
+    from app.routes import scenes as scene_routes
+
+    service = StoryboardService(PlaceholderImageProvider())
+    monkeypatch.setattr(scene_routes, "storyboard_service", service)
+    return service
 
 
 def test_single_scene_builds_structured_storyboard_frame():
@@ -161,7 +171,7 @@ def test_character_reference_is_not_invented_when_scene_does_not_reference_them(
 
 @pytest.mark.anyio
 async def test_placeholder_frame_contains_useful_scene_details(tmp_path, monkeypatch):
-    service = StoryboardService()
+    service = StoryboardService(PlaceholderImageProvider())
     service.output_dir = tmp_path
     mara = make_character("Mara", "stable Mara design")
     frame = service.build_frame(make_scene(), [mara])
@@ -218,7 +228,9 @@ def test_invalid_scene_data_returns_storyboard_validation_error(scene_data):
 
 
 @pytest.mark.anyio
-async def test_storyboard_api_returns_structured_frames_for_story():
+async def test_storyboard_api_returns_structured_frames_for_story(
+    placeholder_storyboard_service,
+):
     await init_db()
     transport = ASGITransport(app=app)
 
@@ -246,7 +258,9 @@ async def test_storyboard_api_returns_structured_frames_for_story():
 
 
 @pytest.mark.anyio
-async def test_single_scene_storyboard_endpoint_preserves_legacy_fields():
+async def test_single_scene_storyboard_endpoint_preserves_legacy_fields(
+    placeholder_storyboard_service,
+):
     await init_db()
     transport = ASGITransport(app=app)
 

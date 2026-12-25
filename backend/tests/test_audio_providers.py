@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from app.config import settings
 from app.services.audio import AudioService
 from app.services.audio_providers import (
+    AIAudioProvider,
     AudioGenerationRequest,
     AudioGenerationResult,
     BaseAudioProvider,
@@ -39,16 +40,10 @@ def test_audio_provider_interface_and_default_registry():
     provider = get_audio_provider()
 
     assert isinstance(provider, BaseAudioProvider)
-    assert isinstance(provider, PlaceholderAudioProvider)
-    assert provider.is_available()
-    assert provider.get_status() == {
-        "provider": "placeholder",
-        "available": True,
-        "status": "available",
-    }
+    assert isinstance(provider, AIAudioProvider)
     assert "placeholder" in list_audio_providers()
     assert "local_audio" in list_audio_providers()
-    assert settings.AUDIO_PROVIDER == "placeholder"
+    assert settings.AUDIO_PROVIDER == "ai_audio"
 
 
 def test_registry_registration_and_lookup():
@@ -119,13 +114,18 @@ async def test_placeholder_is_deterministic_and_does_not_create_audio(tmp_path):
 
 
 def test_audio_service_resolves_configured_placeholder():
-    assert isinstance(AudioService().provider, PlaceholderAudioProvider)
+    assert isinstance(
+        AudioService(PlaceholderAudioProvider()).provider,
+        PlaceholderAudioProvider,
+    )
 
 
 @pytest.mark.anyio
 async def test_audio_service_validates_and_delegates_to_placeholder():
     request = make_request()
-    result = await AudioService().generate_audio(request.model_dump())
+    result = await AudioService(PlaceholderAudioProvider()).generate_audio(
+        request.model_dump()
+    )
 
     assert result.status == "placeholder"
     assert result.provider == "placeholder"
@@ -204,7 +204,7 @@ def test_local_audio_provider_is_registered_and_uses_safe_configuration():
 
     assert isinstance(provider, LocalAudioProvider)
     assert provider.is_available()
-    assert settings.AUDIO_PROVIDER == "placeholder"
+    assert settings.AUDIO_PROVIDER == "ai_audio"
     assert provider.output_dir == settings.AUDIO_OUTPUT_DIR
 
 

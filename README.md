@@ -1,9 +1,9 @@
 # CineAI
 
 CineAI is a local story-to-film workspace: FastAPI analyzes a premise and
-persists its story, characters, and scenes in PostgreSQL; React/Vite presents
-those records and lets the user explicitly request media; provider-neutral
-movie assembly combines local scene assets into an MP4.
+persists its story, characters, and scenes in PostgreSQL; React/Vite guides the
+user through **Create → Visualize → Produce**; and provider-neutral movie
+assembly combines generated scene assets into an MP4.
 
 ## Architecture
 
@@ -11,6 +11,9 @@ movie assembly combines local scene assets into an MP4.
   `frontend/src/services/api.js`.
 - **Backend:** FastAPI routes, Pydantic schemas, services, and provider
   registries under `backend/app/`.
+- **Orchestration:** `backend/app/services/orchestration/` coordinates the
+  existing story, image, video, voice, and audio provider registries without
+  replacing their implementations.
 - **Persistence:** PostgreSQL stores stories, characters, scenes, and movie
   job status/result metadata. Generated media files are stored under
   `generated/`, not in PostgreSQL. Per-scene audio result details remain in
@@ -59,27 +62,41 @@ service and is not suitable for a shared or deployed environment.
    `VITE_API_BASE_URL`, `VITE_MEDIA_BASE_URL`, proxy, and movie polling
    settings. Never put provider credentials in a `VITE_` variable.
 
-4. The UI flow is **Story analysis → review characters/scenes/screenplay →
-   generate selected assets → assemble movie → poll job status → play or
-   download MP4**. Media/model generation is explicit; loading the UI does not
-   invoke providers.
+4. The UI flow is:
+
+   - **Create:** enter a title, genre, language, target duration, and story
+     premise. CineAI analyzes the premise, creates characters and scenes, and
+     requests visual references.
+   - **Visualize:** choose among real generated reference images. A
+     recommendation appears only when a configured evaluator successfully
+     ranks them; unavailable providers never produce placeholder references.
+   - **Produce:** choose a visual style and quality preset, then generate scene
+     videos and assemble the movie. Character, scene, provider, and technical
+     controls remain available under **Advanced Settings**.
+
+   Loading the UI alone does not invoke model providers. Analysis and reference
+   generation begin when the user chooses **Create My Movie**; video and movie
+   assembly begin when they choose **Generate Movie**.
 
 ## Providers and defaults
 
 | Asset | Default | Optional provider | Runtime |
 |---|---|---|---|
 | Story analysis | `rule_based` | `local_llm` | Isolated CPU llama.cpp environment and a separately downloaded local GGUF |
-| Storyboard image | `placeholder` | `onnx_directml` | ONNX Runtime DirectML and local SD 1.5 ONNX files; verified dimensions are 512×512 |
-| Dialogue voice | `placeholder` | `piper_onnx` | Piper + ONNX Runtime DirectML and a local Piper ONNX voice |
-| Scene video | `placeholder` | `cogvideox` | Isolated `.venv-video-cogvideox`, NVIDIA CUDA, local/cached CogVideoX-2B |
-| Scene audio | `placeholder` | `local_audio`, `ai_audio` | Deterministic procedural WAV, or isolated `.venv-audio` + local AudioLDM 2 + NVIDIA CUDA |
+| Storyboard image | `onnx_directml` | `placeholder` | ONNX Runtime DirectML and local SD 1.5 ONNX files; 512×512 |
+| Voice and narration | `piper_onnx` | `placeholder` | Piper + ONNX Runtime DirectML and a local Piper ONNX voice |
+| Scene video | `cogvideox` | `placeholder` | Isolated `.venv-video-cogvideox`, NVIDIA CUDA, local/cached CogVideoX-2B |
+| Scene audio | `ai_audio` | `local_audio`, `placeholder` | Isolated `.venv-audio` + local AudioLDM 2 + NVIDIA CUDA |
 
-`placeholder` providers are safe defaults and do not claim to produce AI
-media. `local_audio` writes procedural WAV files and is **not AI-generated**.
-ONNX DirectML image generation and Piper are real local inference; CogVideoX
-and AudioLDM 2 are GPU-backed and opt-in. Avoid running multiple GPU providers
-at once on an 8 GB GPU. Optional model weights are not installed by the main
-backend requirements.
+`placeholder` providers do not claim to produce AI media and are reported as
+unavailable for real generation. `local_audio` writes procedural WAV files
+and is **not AI-generated**. ONNX DirectML, Piper, CogVideoX, and AudioLDM 2
+use local model inference. Avoid running multiple GPU providers at once on an
+8 GB GPU. Model weights are not installed by the backend requirements.
+
+Visual candidates are generated locally with distinct seeds. They are shown
+without a ranking or recommendation until a local evaluator is available;
+candidate images and prompts are not sent to cloud ranking services.
 
 The root `backend/.env.example` lists safe defaults and relevant environment
 variables. Copy it to `backend/.env`; keep the latter private. Optional
@@ -95,22 +112,32 @@ Generated media locations:
 - Scene videos: `generated/videos/`
 - Final movies: `generated/movies/`
 
-### Optional ONNX DirectML Storyboard Provider
+### ONNX DirectML Storyboard Provider
 
-The storyboard image provider defaults to `placeholder`. To opt into the
-experimental `onnx_directml` provider, make the Stable Diffusion 1.5 ONNX model
-files available under `models/image/sd15-onnx/` (or set `IMAGE_MODEL_DIR`), and
-run the backend in a Python environment with ONNX Runtime DirectML available.
-Configure `IMAGE_PROVIDER=onnx_directml`, `IMAGE_WIDTH=512`, and
-`IMAGE_HEIGHT=512`; `IMAGE_SEED` controls the default seed. The provider creates
+The default image provider is `onnx_directml`. Make the Stable Diffusion 1.5
+ONNX model files available under `models/image/sd15-onnx/` (or set
+`IMAGE_MODEL_DIR`) and use ONNX Runtime DirectML on Windows. The supported image
+size is 512×512; `IMAGE_SEED` controls the default seed. The provider creates
 fresh DirectML sessions for each image and does not load or run the optional
-safety checker. The placeholder provider remains the default.
+safety checker. The placeholder provider remains available only as an
+explicitly unavailable choice.
 
-### Optional CogVideoX scene-video provider
+Install the local Python runtime dependencies after the main backend
+requirements. Piper's upstream dependency requests the CPU ONNX Runtime
+distribution, so install it without dependencies to keep the shared DirectML
+runtime intact:
 
-Scene video generation defaults to `VIDEO_PROVIDER=placeholder`. To opt into
-the experimental `cogvideox` provider, use the isolated
-`.venv-video-cogvideox` environment and set `VIDEO_PROVIDER=cogvideox`.
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\.venv\Scripts\python.exe -m pip install --no-deps -r backend\requirements-local-providers.txt
+```
+
+### CogVideoX scene-video provider
+
+Scene video generation defaults to `VIDEO_PROVIDER=cogvideox`. It uses the
+isolated `.venv-video-cogvideox` environment. To explicitly disable real video
+generation, set `VIDEO_PROVIDER=placeholder`; scene generation fails clearly
+rather than treating a placeholder as a generated video.
 `COGVIDEOX_PYTHON_PATH` selects that environment's Python executable;
 `COGVIDEOX_MODEL_PATH` can point to a local model snapshot, while
 `COGVIDEOX_CACHE_DIR` selects the Hugging Face cache when loading by model ID.
@@ -118,10 +145,10 @@ The default model ID and revision are pinned in the backend settings.
 
 CogVideoX is not imported or loaded during FastAPI startup. The provider starts
 the isolated runtime only when a scene-generation request is made, uses FP16
-with sequential CPU offload, and requires an NVIDIA CUDA GPU. Its safe defaults
-are 720x480, 8 frames, 8 FPS, and 2 inference steps; the 2B model is restricted
-to its verified 720x480 output resolution. CogVideoX dependencies are not added
-to the main backend requirements.
+with hybrid CPU offload, and requires an NVIDIA CUDA GPU. Its defaults are
+720x480, 16 frames, 8 FPS, and 18 inference steps with the DPM scheduler; the
+2B model is restricted to its verified 720x480 output resolution. CogVideoX
+dependencies are not added to the main backend requirements.
 
 #### Resumable video batches
 
@@ -181,9 +208,9 @@ python -m pytest backend/tests/test_cogvideox_smoke.py -v
 library to write deterministic WAV assets for ambience, simple sound effects,
 and procedural music patterns. These functional test assets are not
 AI-generated music. No model, external API, FFmpeg, or additional package is
-required. The provider remains opt-in; `AUDIO_PROVIDER=placeholder` is still
-the default. Generated files use `AUDIO_OUTPUT_DIR` unless a request specifies
-another output directory.
+required. The default movie sound provider is AudioLDM 2 through
+`AUDIO_PROVIDER=ai_audio`. Generated files use `AUDIO_OUTPUT_DIR` unless a
+request specifies another output directory.
 
 The local audio smoke test is opt-in:
 
@@ -195,10 +222,10 @@ python -m pytest backend/tests/test_local_audio_smoke.py -v
 
 ### Audio Provider Architecture
 
-Audio generation is provider-based, with `AUDIO_PROVIDER=placeholder` as the
+Audio generation is provider-based, with `AUDIO_PROVIDER=ai_audio` as the
 default. `local_audio` creates deterministic procedural test assets, while
-`ai_audio` is an optional isolated model runtime. Piper remains responsible
-for dialogue and narration.
+AudioLDM 2 runs in its isolated local model runtime. Piper generates dialogue
+and narration.
 
 ### Step 7.3 — AI Audio Generation
 
@@ -217,7 +244,7 @@ buffers, peak VRAM is estimated at 4–7 GB for short clips. CPU offload is
 enabled. Host memory use is estimated at 8–12 GB for the offloaded pipeline.
 These are estimates, not verified requirements. CPU-only generation is
 disabled. The model accepts up to 10 seconds per request in this integration,
-with a default maximum of 5 seconds and 20 inference steps. The model card and
+with a default maximum of 10 seconds and 20 inference steps. The model card and
 [Diffusers AudioLDM 2 documentation](https://huggingface.co/docs/diffusers/api/pipelines/audioldm2)
 describe the supported text-to-audio tasks and inference controls.
 
@@ -239,10 +266,9 @@ Download the pinned model explicitly to `models/audio/audioldm2/` (about
 
 The download script selects safetensors and supporting config files only; it
 does not download the duplicate `.bin` checkpoints. Runtime model loading is
-local-only and never downloads weights during a request. Configure
-`AUDIO_PROVIDER=ai_audio` to opt in; `placeholder` remains the default. The
-worker runs in `.venv-audio`, validates CUDA/NVIDIA availability, uses FP16,
-batch size 1, and Diffusers model CPU offload.
+local-only and never downloads weights during a request. The default
+`AUDIO_PROVIDER=ai_audio` uses `.venv-audio`, validates CUDA/NVIDIA
+availability, uses FP16, batch size 1, and Diffusers model CPU offload.
 
 Example request:
 
@@ -277,11 +303,11 @@ Procedural `local_audio` remains explicitly non-AI
 
 ### Scene and Movie Audio
 
-`AUDIO_PROVIDER=placeholder` remains the default and does not generate audio
-for movie jobs. Set `AUDIO_PROVIDER=local_audio` to create deterministic
-procedural WAV assets, or opt in to `AUDIO_PROVIDER=ai_audio` for GPU-backed
-AudioLDM 2 generation through `.venv-audio`. AI generation is computationally
-expensive and uses only the local model; request-time downloads are disabled.
+`AUDIO_PROVIDER=ai_audio` is the default for movie jobs and generates real
+local AudioLDM 2 assets through `.venv-audio`. Set
+`AUDIO_PROVIDER=local_audio` only for deterministic procedural WAV assets;
+those are not AI-generated. Model weights are local-only and request-time
+downloads are disabled.
 
 The scene endpoint `POST /api/scenes/{scene_number}/audio` builds a
 deterministic prompt from the stored scene and returns an
@@ -289,32 +315,34 @@ deterministic prompt from the stored scene and returns an
 `audio_type`, `duration_seconds`, and `seed`. The audio type is selected from
 scene cues when omitted; dialogue text is not sent to the audio model.
 
-When a non-placeholder audio provider is configured, movie rendering attempts
-to generate one scene-audio asset per scene in the background. Use
-`GET /api/movie/audio/{movie_id}` to retrieve per-scene results and metadata
-while the backend process is running. Audio files remain in the
+When a real audio provider is configured, movie rendering generates one
+scene-audio asset per scene in the background. A failed real audio generation
+fails the movie job instead of silently assembling a success-shaped result.
+Use `GET /api/movie/audio/{movie_id}` to retrieve per-scene results and
+metadata while the backend process is running. Audio files remain in the
 generated-media directory; no binary audio data is stored in PostgreSQL.
 
 ### Movie Assembly and Final Rendering
 
-`POST /api/movie/render` now reads the story's ordered scenes and assembles
-their existing local media into a real H.264/AAC MP4. It prefers each scene's
-video file and falls back to its storyboard image. Dialogue WAV references and
-configured scene ambience, effects, and music are placed on the scene timeline;
-audio is mixed and encoded as AAC. Scene transitions default to cuts, with
-crossfades supported by the provider-neutral assembly request.
+The normal CineAI production flow creates a real MP4 for every scene before
+calling `POST /api/movie/render`. The render job generates Piper narration or
+dialogue and AudioLDM 2 scene audio, then uses the existing MovieAssembler to
+assemble the ordered scene MP4s. The production path never passes storyboard
+images as movie content. MovieAssembler itself remains reusable for other
+callers that intentionally supply still images.
 
 Movie assembly uses the CPU-side FFmpeg binary provided by
-`imageio-ffmpeg`; it does not import or call CogVideoX, AudioLDM 2, Piper, ONNX
-Runtime, PyTorch, or Diffusers. It combines already-generated files only, so
-movie rendering does not start image, video, or voice generation. Configure
-those existing providers and create assets separately. `AUDIO_PROVIDER` remains
-`placeholder` by default; choosing a non-placeholder audio provider continues
-to opt in to Step 7.4 scene-audio generation.
+`imageio-ffmpeg`; MovieAssembler itself does not import or call model runtimes.
+The higher-level movie job coordinates the existing local voice and audio
+providers before passing validated media to the assembler. The selected
+reference ID and URL are preserved in process-local movie job state and its
+response; they are not added to PostgreSQL. The reference's visual description
+is used as textual direction when scene prompts are generated. The current
+CogVideoX provider is text-to-video and does not accept image conditioning.
 
-Each scene must have an existing local video or storyboard image under the
+Each scene must have an existing local generated video under the
 generated-media directory. Missing or invalid assets cause the movie job to
-finish as `failed` rather than returning a dummy MP4. Poll
+finish as `failed` rather than falling back to a storyboard or dummy MP4. Poll
 `GET /api/movie/status/{movie_id}` for completion; the existing `video_url`
 points to the final file under `/generated/movies/`. Media stays on disk and no
 binary assets are stored in PostgreSQL. Dialogue clips start at the beginning
@@ -323,15 +351,14 @@ timing; audio asset offsets can be supplied to the assembly service directly.
 
 ### Piper ONNX voice
 
-Set `VOICE_PROVIDER=piper_onnx` only in a backend Python environment with the
-`piper` and ONNX Runtime DirectML modules available. `PIPER_MODEL_PATH` must
+The default `VOICE_PROVIDER=piper_onnx` requires the `piper` and ONNX Runtime
+DirectML modules in the backend Python environment. `PIPER_MODEL_PATH` must
 name a local `.onnx` voice model with its companion `.onnx.json` configuration.
 The provider validates that DirectML is enabled, writes validated PCM WAV
-files to `generated/voice/`, and removes incomplete outputs. The frontend
-requests one representative voice preview per character; if its text exactly
-matches a stored dialogue line, that line's existing `audio_url` field is
-updated so the movie assembler can include it. Other dialogue lines are not
-automatically synthesized.
+files to `generated/voice/`, and removes incomplete outputs. Movie rendering
+synthesizes stored dialogue and the story-premise narration, then saves the
+resulting URLs in the existing scene-dialogue JSON field. This uses the
+existing schema and leaves the MovieAssembler unchanged.
 
 ## Verification
 

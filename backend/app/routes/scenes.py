@@ -23,6 +23,8 @@ from ..services.storyboard import StoryboardGenerationError
 from ..services.audio import AudioService, SceneAudioOptions
 from ..services.video import VideoService
 from ..services.video_providers import VideoGenerationRequest
+from ..services.orchestration.movie_orchestrator import movie_orchestrator
+from ..services.orchestration.provider_router import resolve_provider
 from ..services.screenplay import (
     ScreenplayService,
     ScreenplayGenerationError,
@@ -36,7 +38,7 @@ router = APIRouter()
 storyboard_service = StoryboardService()
 audio_service = AudioService()
 video_service = VideoService()
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn")
 
 # In-memory storage fallback for backwards compatibility
 _SCENES_STORE: List[Scene] = []
@@ -209,7 +211,14 @@ async def generate_scene_audio(
         scene = matching_scenes[0]
 
     try:
-        result = await audio_service.generate_scene_audio(
+        selected_audio_service = (
+            audio_service
+            if scene_options.provider is None
+            else AudioService(
+                provider=resolve_provider("audio", scene_options.provider)
+            )
+        )
+        result = await selected_audio_service.generate_scene_audio(
             scene,
             audio_type=scene_options.audio_type,
             duration_seconds=scene_options.duration_seconds,
@@ -305,60 +314,57 @@ async def generate_scene_video(
             },
         }
     )
-    generation_result = await video_service.generate_scene_video(
-        generation_request
+    requested_provider = generation_request.provider or settings.VIDEO_PROVIDER
+    logger.info(
+        "[BACKEND ROUTE] endpoint=POST /api/scenes/%s/video scene_id=%s story=%s "
+        "prompt=%r requested_provider=%s",
+        scene.scene_number,
+        generation_request.scene_id,
+        scene.story_id,
+        generation_request.prompt,
+        requested_provider,
     )
-    video_url = None
+    try:
+        generation_result, video_url = await movie_orchestrator.generate_scene_video(
+            generation_request,
+            scene,
+            stored_scene,
+            db,
+            video_service,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    if generation_result.status == "generated":
-        output_path = generation_result.output_path
-        if output_path is None or not output_path.is_file():
-            generation_result = generation_result.model_copy(
-                update={
-                    "status": "failed",
-                    "error": "Video provider reported success without an output file.",
-                }
-            )
-        else:
-            try:
-                relative_path = output_path.resolve().relative_to(
-                    settings.MEDIA_ROOT.resolve()
+    if generation_result.status == "generated" and video_url:
+        logger.info(
+            "[BACKEND ROUTE] scene asset persisted scene_id=%s "
+            "video_url=%s provider=%s",
+            generation_request.scene_id,
+            video_url,
+            generation_result.provider,
+        )
+        for index, item in enumerate(_SCENES_STORE):
+            if (
+                item.scene_number == scene_number
+                and item.story_id == scene.story_id
+            ):
+                _SCENES_STORE[index] = item.model_copy(
+                    update={"video_url": video_url}
                 )
-            except ValueError:
-                generation_result = generation_result.model_copy(
-                    update={
-                        "status": "failed",
-                        "error": "Generated video is outside the public media directory.",
-                    }
-                )
-            else:
-                video_url = f"/generated/{relative_path.as_posix()}"
-                if stored_scene is not None:
-                    stored_scene.video_url = video_url
-                    try:
-                        await db.commit()
-                    except SQLAlchemyError as exc:
-                        await db.rollback()
-                        logger.exception(
-                            "Could not persist generated video for scene %s",
-                            scene_number,
-                        )
-                        raise HTTPException(
-                            status_code=500,
-                            detail="Video was generated but its scene reference could not be saved.",
-                        ) from exc
-                for index, item in enumerate(_SCENES_STORE):
-                    if (
-                        item.scene_number == scene_number
-                        and item.story_id == scene.story_id
-                    ):
-                        _SCENES_STORE[index] = item.model_copy(
-                            update={"video_url": video_url}
-                        )
-                        break
+                break
 
     response = generation_result.model_dump(mode="json")
     response["video_url"] = video_url
+    logger.info(
+        "[BACKEND ROUTE] response scene_id=%s scene_number=%s status=%s "
+        "provider=%s video_url=%s output_path=%s",
+        generation_request.scene_id,
+        scene.scene_number,
+        generation_result.status,
+        generation_result.provider,
+        video_url,
+        generation_result.output_path,
+    )
     return response
 
 
@@ -435,6 +441,13 @@ async def generate_scene_storyboard(
     """Generate a storyboard frame specification and local placeholder image."""
     from ..routes.characters import _CHARACTERS_STORE
 
+    active_storyboard_service = (
+        storyboard_service
+        if request.provider is None
+        else StoryboardService(
+            image_provider=resolve_provider("image", request.provider)
+        )
+    )
     scene = next(
         (
             item for item in _SCENES_STORE
@@ -504,7 +517,7 @@ async def generate_scene_storyboard(
 
     if scene is None:
         prompt = request.prompt_override or f"Cinematic visual for scene {request.scene_number}"
-        result = await storyboard_service.generate_image(
+        result = await active_storyboard_service.generate_image(
             prompt,
             {"scene_number": request.scene_number},
         )
@@ -518,13 +531,13 @@ async def generate_scene_storyboard(
         }
 
     try:
-        frame = storyboard_service.build_frame(scene, characters)
+        frame = active_storyboard_service.build_frame(scene, characters)
     except StoryboardGenerationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if request.prompt_override:
         frame.visual_prompt = request.prompt_override
-    frame = (await storyboard_service.render_frames([frame]))[0]
+    frame = (await active_storyboard_service.render_frames([frame]))[0]
 
     # Update in database if scene exists
     try:

@@ -5,13 +5,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
 from ..models import StoryAnalysisRequest, StoryAnalysisResponse
-from ..services.story_analyzer import StoryAnalyzerService
 from ..services.ai import StoryAnalysisError, ProviderNotAvailableError, InvalidProviderError
+from ..services.orchestration.movie_orchestrator import movie_orchestrator
 
 logger = logging.getLogger("uvicorn")
 
 router = APIRouter()
-story_service = StoryAnalyzerService()
 
 
 @router.post("/analyze", response_model=StoryAnalysisResponse, status_code=status.HTTP_201_CREATED)
@@ -24,7 +23,7 @@ async def analyze_story(
     Persists the structured story, characters, and scenes directly into PostgreSQL.
     """
     try:
-        response = await story_service.analyze(request, db=db)
+        response = await movie_orchestrator.analyze_story(request, db=db)
         return response
     except ProviderNotAvailableError as pne:
         raise HTTPException(
@@ -71,7 +70,7 @@ async def get_sample_story():
 @router.get("/{story_id}", response_model=StoryAnalysisResponse)
 async def get_story(story_id: str, db: AsyncSession = Depends(get_db)):
     """Retrieve an analyzed story by ID from PostgreSQL."""
-    story = await story_service.get_story_by_id(story_id, db=db)
+    story = await movie_orchestrator.story.service.get_story_by_id(story_id, db=db)
     if not story:
         raise HTTPException(status_code=404, detail=f"Story with ID '{story_id}' not found.")
     return story
@@ -85,13 +84,17 @@ async def list_stories(
     db: AsyncSession = Depends(get_db),
 ):
     """List analyzed stories stored in PostgreSQL."""
-    return await story_service.list_stories(db=db, limit=limit, offset=offset)
+    return await movie_orchestrator.story.service.list_stories(
+        db=db,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.delete("/{story_id}", response_model=dict)
 async def delete_story(story_id: str, db: AsyncSession = Depends(get_db)):
     """Delete an analyzed story from PostgreSQL."""
-    deleted = await story_service.delete_story(story_id, db=db)
+    deleted = await movie_orchestrator.story.service.delete_story(story_id, db=db)
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Story with ID '{story_id}' not found.")
     return {"status": "success", "message": f"Story '{story_id}' deleted successfully."}

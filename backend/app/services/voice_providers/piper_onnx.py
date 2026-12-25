@@ -54,11 +54,36 @@ class PiperONNXVoiceProvider(BaseVoiceProvider):
             return False
 
     def is_available(self) -> bool:
-        return (
-            self.model_path.is_file()
-            and self.config_path.is_file()
-            and self._runtime_installed()
-        )
+        if not self.model_path.is_file() or not self.config_path.is_file():
+            return False
+        if not self._runtime_installed():
+            return False
+        try:
+            _, runtime = self._load_runtime()
+            return "DmlExecutionProvider" in runtime.get_available_providers()
+        except RuntimeError:
+            return False
+
+    def get_availability_error(self) -> str:
+        missing_files = [
+            str(path)
+            for path in (self.model_path, self.config_path)
+            if not path.is_file()
+        ]
+        if missing_files:
+            return "Piper model files are missing: " + ", ".join(missing_files)
+        if not self._runtime_installed():
+            return (
+                "Piper and ONNX Runtime must be installed in the active "
+                "Python environment."
+            )
+        try:
+            _, runtime = self._load_runtime()
+        except RuntimeError as exc:
+            return str(exc)
+        if "DmlExecutionProvider" not in runtime.get_available_providers():
+            return "ONNX Runtime does not provide DmlExecutionProvider."
+        return "Piper ONNX is unavailable."
 
     def _load_runtime(self) -> Tuple[Any, Any]:
         try:
@@ -157,10 +182,20 @@ class PiperONNXVoiceProvider(BaseVoiceProvider):
                     "Python environment.",
                 )
 
+            logger.info(
+                "[PIPER] initialization status=starting model_path=%s "
+                "device=DmlExecutionProvider",
+                self.model_path,
+            )
             piper, runtime = self._load_runtime()
             session = self._create_session(runtime)
             session_providers = session.get_providers()
             runtime_provider = session_providers[0]
+            logger.info(
+                "[PIPER] initialization status=ready model_path=%s providers=%s",
+                self.model_path,
+                session_providers,
+            )
 
             with self.config_path.open("r", encoding="utf-8") as config_file:
                 voice_config = piper.PiperConfig.from_dict(json.load(config_file))
@@ -174,6 +209,13 @@ class PiperONNXVoiceProvider(BaseVoiceProvider):
             self.output_dir.mkdir(parents=True, exist_ok=True)
             with output_path.open("xb") as output_file:
                 output_created = True
+                logger.info(
+                    "[PIPER] generation started character=%s text_chars=%s "
+                    "output_path=%s",
+                    request.character_name or request.character_id or "narrator",
+                    len(request.text),
+                    output_path,
+                )
                 inference_started = time.perf_counter()
                 with wave.open(output_file, "wb") as wav_file:
                     voice.synthesize_wav(request.text, wav_file)
@@ -200,6 +242,17 @@ class PiperONNXVoiceProvider(BaseVoiceProvider):
                 raise ValueError("Piper produced an invalid or empty PCM WAV file.")
 
             succeeded = True
+            logger.info(
+                "[OUTPUT] provider=%s path=%s exists=%s size_bytes=%s "
+                "duration_seconds=%.3f sample_rate=%s channels=%s",
+                self.name,
+                output_path,
+                output_path.is_file(),
+                file_size,
+                duration_seconds,
+                sample_rate,
+                channels,
+            )
             return VoiceGenerationResult(
                 provider=self.name,
                 status="generated",

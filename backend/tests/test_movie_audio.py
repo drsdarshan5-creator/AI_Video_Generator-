@@ -1,10 +1,12 @@
 from importlib import import_module
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 from fastapi import HTTPException
 import pytest
 from PIL import Image
+import wave
 
 import imageio_ffmpeg
 from app.config import settings
@@ -27,21 +29,32 @@ def make_scene():
         visual_prompt="A forest at dawn.",
         duration_seconds=3,
         image_url="/generated/images/scene.png",
+        video_url="/generated/videos/scene.mp4",
     )
 
 
 class FakeAudioService:
-    def __init__(self, provider_name):
+    def __init__(self, provider_name, output_dir=None):
         self.provider = SimpleNamespace(name=provider_name)
         self.generated_scenes = []
+        self.output_dir = output_dir
 
     async def generate_scene_audio(self, scene):
         self.generated_scenes.append(scene)
+        output_path = Path("/generated/audio/scene.wav")
+        if self.output_dir is not None:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            output_path = self.output_dir / f"scene_{scene.scene_number}.wav"
+            with wave.open(str(output_path), "wb") as wav_file:
+                wav_file.setnchannels(1)
+                wav_file.setsampwidth(2)
+                wav_file.setframerate(22050)
+                wav_file.writeframes(b"\x00\x00" * 22050 * 3)
         return AudioGenerationResult(
             provider=self.provider.name,
             status="generated",
             audio_type="ambience",
-            output_path=Path("/generated/audio/scene.wav"),
+            output_path=output_path,
             duration_seconds=3,
             sample_rate=16000,
             channels=1,
@@ -98,7 +111,7 @@ async def test_movie_pipeline_generates_and_exposes_audio_only_when_opted_in(
 
     monkeypatch.setattr(settings, "MEDIA_ROOT", tmp_path)
     monkeypatch.setattr(video_module.asyncio, "sleep", no_wait)
-    audio_service = FakeAudioService("ai_audio")
+    audio_service = FakeAudioService("ai_audio", tmp_path / "audio")
     assembler = FakeMovieAssembler()
     service = VideoService(
         audio_service=audio_service,
@@ -119,9 +132,10 @@ async def test_movie_pipeline_generates_and_exposes_audio_only_when_opted_in(
     assert audio_service.generated_scenes[0].scene_number == 1
     assert results[0]["scene_number"] == 1
     assert results[0]["audio"]["metadata"]["prompt"] == "cinematic forest at dawn"
-    assert str(
-        assembler.requests[0].scenes[0].ambience_tracks[0].path
-    ).replace("\\", "/") == "/generated/audio/scene.wav"
+    assert (
+        Path(assembler.requests[0].scenes[0].ambience_tracks[0].path)
+        == tmp_path / "audio" / "scene_1.wav"
+    )
     assert service._jobs[movie_id]["status"] == "completed"
     assert (tmp_path / "movies" / f"{movie_id}.mp4").is_file()
 
@@ -146,9 +160,10 @@ async def test_movie_pipeline_surfaces_scene_audio_failures(tmp_path, monkeypatc
 
     monkeypatch.setattr(settings, "MEDIA_ROOT", tmp_path)
     monkeypatch.setattr(video_module.asyncio, "sleep", no_wait)
+    assembler = FakeMovieAssembler()
     service = VideoService(
         audio_service=FailedAudioService("ai_audio"),
-        movie_assembler=FakeMovieAssembler(),
+        movie_assembler=assembler,
     )
     service.movies_dir = tmp_path / "movies"
     movie_id = "movie-audio-failure"
@@ -159,7 +174,10 @@ async def test_movie_pipeline_surfaces_scene_audio_failures(tmp_path, monkeypatc
 
     results = service.get_movie_audio_results(movie_id)
     assert results[0]["audio"]["status"] == "failed"
-    assert "scene audio failures" in service._jobs[movie_id]["message"]
+    assert service._jobs[movie_id]["status"] == "failed"
+    assert service._jobs[movie_id]["audio_status"] == "failed"
+    assert "test generation failure" in service._jobs[movie_id]["message"]
+    assert assembler.requests == []
 
 
 @pytest.mark.anyio
@@ -207,6 +225,34 @@ async def test_movie_pipeline_assembles_a_real_mp4_from_scene_assets(
     image_path = tmp_path / "images" / "scene.png"
     image_path.parent.mkdir(parents=True)
     Image.new("RGB", (320, 240), (25, 45, 70)).save(image_path)
+    source_video_path = tmp_path / "videos" / "scene.mp4"
+    source_video_path.parent.mkdir(parents=True)
+    encoded_scene = subprocess.run(
+        [
+            imageio_ffmpeg.get_ffmpeg_exe(),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-loop",
+            "1",
+            "-framerate",
+            "8",
+            "-i",
+            str(image_path),
+            "-frames:v",
+            "12",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(source_video_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert encoded_scene.returncode == 0, encoded_scene.stderr
 
     movies_dir = tmp_path / "movies"
     assembler = MovieAssembler(
@@ -249,7 +295,7 @@ async def test_movie_pipeline_fails_without_visual_assets(tmp_path, monkeypatch)
 
     monkeypatch.setattr(settings, "MEDIA_ROOT", tmp_path)
     monkeypatch.setattr(video_module.asyncio, "sleep", no_wait)
-    audio_service = FakeAudioService("ai_audio")
+    audio_service = FakeAudioService("ai_audio", tmp_path / "audio")
     movies_dir = tmp_path / "movies"
     service = VideoService(
         audio_service=audio_service,
@@ -265,6 +311,7 @@ async def test_movie_pipeline_fails_without_visual_assets(tmp_path, monkeypatch)
     service._jobs[movie_id] = {"movie_id": movie_id, "status": "processing"}
     scene = make_scene()
     scene.image_url = "/generated/images/missing.png"
+    scene.video_url = None
 
     await service._process_render(movie_id, "Test Movie", [scene])
 
@@ -282,7 +329,7 @@ async def test_movie_route_loads_scenes_for_opted_in_audio_provider(
     video_module = import_module("app.services.video")
     movie_route = import_module("app.routes.movie")
     scene = make_scene()
-    audio_service = FakeAudioService("ai_audio")
+    audio_service = FakeAudioService("ai_audio", tmp_path / "audio")
     monkeypatch.setattr(settings, "MEDIA_ROOT", tmp_path)
     service = VideoService(
         audio_service=audio_service,
@@ -385,8 +432,11 @@ async def test_movie_route_preserves_render_response_when_story_has_no_scenes(
     assert started["scenes"] == []
 
 
-def test_movie_request_schema_remains_unchanged():
+def test_movie_request_schema_adds_optional_production_state():
     request = MovieRenderRequest(story_id="story-1", title="A Film")
 
     assert request.fps == 24
     assert request.resolution == "1080p"
+    assert request.narration_text is None
+    assert request.selected_reference_id is None
+    assert request.selected_reference_url is None
