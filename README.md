@@ -71,7 +71,7 @@ service and is not suitable for a shared or deployed environment.
 | Story analysis | `rule_based` | `local_llm` | Local [Ollama](https://ollama.com) server with a pulled model (default `qwen3:8b`) |
 | Storyboard image | `placeholder` | `onnx_directml` | ONNX Runtime DirectML and local SD 1.5 ONNX files; verified dimensions are 512×512 |
 | Dialogue voice | `placeholder` | `piper_onnx` | Piper + ONNX Runtime DirectML and a local Piper ONNX voice |
-| Scene video | `placeholder` | `cogvideox` | Isolated `.venv-video-cogvideox`, NVIDIA CUDA, local/cached CogVideoX-2B |
+| Scene video | `placeholder` | `wan22`, `cogvideox` | Isolated `.venv-video-wan22` + Wan 2.2 TI2V-5B (image-to-video from storyboards), or `.venv-video-cogvideox` + CogVideoX-2B; NVIDIA CUDA |
 | Scene audio | `placeholder` | `local_audio`, `ai_audio` | Deterministic procedural WAV, or isolated `.venv-audio` + local AudioLDM 2 + NVIDIA CUDA |
 
 `placeholder` providers are safe defaults and do not claim to produce AI
@@ -126,6 +126,57 @@ Configure `IMAGE_PROVIDER=onnx_directml`, `IMAGE_WIDTH=512`, and
 `IMAGE_HEIGHT=512`; `IMAGE_SEED` controls the default seed. The provider creates
 fresh DirectML sessions for each image and does not load or run the optional
 safety checker. The placeholder provider remains the default.
+
+### Wan 2.2 TI2V-5B scene-video provider (recommended)
+
+`wan22` runs [Wan 2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
+(Apache 2.0) in an isolated environment. When a scene has a storyboard image,
+the clip is generated **image-to-video** from that frame, so characters and
+sets match the storyboard; otherwise it falls back to text-to-video. Generate
+storyboards first for the best results.
+
+1. Create the isolated environment (RTX 50-series GPUs need the cu128 wheels):
+
+   ```powershell
+   python -m venv .venv-video-wan22
+   .\.venv-video-wan22\Scripts\python.exe -m pip install --upgrade pip
+   .\.venv-video-wan22\Scripts\python.exe -m pip install --extra-index-url https://download.pytorch.org/whl/cu128 -r backend/requirements-video-wan22.txt
+   ```
+
+2. Set `VIDEO_PROVIDER=wan22` in `backend/.env`. On first use the model
+   downloads to the Hugging Face cache; it is large (tens of GB, including the
+   UMT5 text encoder), so download it ahead of time.
+   To use a pre-downloaded copy, set `WAN22_MODEL_PATH` (this also disables
+   downloads), and pin `WAN22_MODEL_REVISION` to a commit for reproducibility.
+
+3. Verify on the GPU machine (skipped unless enabled):
+
+   ```powershell
+   $env:CINEAI_WAN22_SMOKE='1'
+   python -m pytest backend/tests/test_wan22_smoke.py -v -s
+   ```
+
+Defaults target an 8 GB GPU with 24 GB RAM: 832×480 at 24 fps, 30 steps,
+guidance 5.0 and `WAN22_OFFLOAD=group` (weights stream to the GPU layer by
+layer). Clip length follows the scene duration, rounded to Wan's 4n+1 frame
+counts and capped at `WAN22_MAX_FRAMES=121` (~5 s); longer scenes hold the last
+frame during movie assembly. Tuning:
+
+| Setting | Default | Notes |
+|---|---|---|
+| `WAN22_OFFLOAD` | `group` | `sequential` uses the least VRAM but is slowest; `model` needs ~16 GB+; `none` needs ~24 GB+ |
+| `WAN22_GROUP_OFFLOAD_USE_STREAM` | `false` | Faster, but pins more system RAM |
+| `WAN22_WIDTH` / `WAN22_HEIGHT` | `832` / `480` | Multiples of 32; native quality is 1280×704 |
+| `WAN22_STEPS` | `30` | The model card uses 50; fewer is faster but softer |
+| `WAN22_USE_STORYBOARD_IMAGE` | `true` | `false` forces text-to-video |
+| `WAN22_TIMEOUT_SECONDS` | `3600` | Per clip |
+
+Expect several minutes or more per clip on an 8 GB laptop GPU. With offloading
+the model weights live in system RAM (roughly 20+ GB in bfloat16), so 24 GB of
+RAM is tight: close other apps, and make sure Windows has a large page file. If you get CUDA
+out-of-memory errors, try `WAN22_OFFLOAD=sequential` or a smaller resolution
+such as 640×384. Don't run the local LLM, image and video models at the same
+time; the LLM unloads itself after each story.
 
 ### Optional CogVideoX scene-video provider
 

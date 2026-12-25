@@ -11,9 +11,11 @@ from .base import (
 )
 from .cogvideox import CogVideoXVideoProvider
 from .placeholder import PlaceholderVideoProvider
+from .wan22 import Wan22VideoProvider
 
 register_video_provider("placeholder", PlaceholderVideoProvider)
 register_video_provider("cogvideox", CogVideoXVideoProvider)
+register_video_provider("wan22", Wan22VideoProvider)
 
 __all__ = [
     "BaseVideoProvider",
@@ -24,6 +26,7 @@ __all__ = [
     "VideoGenerationRequest",
     "VideoGenerationResult",
     "VideoProviderError",
+    "Wan22VideoProvider",
     "get_video_provider",
     "list_video_providers",
     "register_video_provider",

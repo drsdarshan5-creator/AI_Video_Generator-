@@ -6,7 +6,7 @@ const REQUEST_TIMEOUT_MS = {
   voice: 600000,
   image: 600000,
   audio: 930000,
-  video: 1850000,
+  video: 3700000,
   movieStatus: 15000,
 };
 

@@ -1,0 +1,12 @@
+# Isolated runtime for VIDEO_PROVIDER=wan22 (.venv-video-wan22). Install with:
+#   pip install --extra-index-url https://download.pytorch.org/whl/cu128 -r backend/requirements-video-wan22.txt
+# cu128 wheels are required for RTX 50-series (Blackwell) GPUs.
+torch==2.10.0+cu128
+diffusers==0.43.0
+transformers==5.24.0
+accelerate==1.16.0
+huggingface_hub>=0.36.0,<2
+ftfy>=6.2
+pillow>=10.2.0
+imageio>=2.34
+imageio-ffmpeg>=0.6.0
