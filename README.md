@@ -170,6 +170,7 @@ frame during movie assembly. Tuning:
 | `WAN22_STEPS` | `30` | The model card uses 50; fewer is faster but softer |
 | `WAN22_USE_STORYBOARD_IMAGE` | `true` | `false` forces text-to-video |
 | `WAN22_TIMEOUT_SECONDS` | `3600` | Per clip |
+| `WAN22_KEEP_WARM_SECONDS` | `600` | Keep the worker and model loaded between clips; it exits after this many idle seconds. `0` = fresh process per clip |
 
 Measured on an RTX 5050 Laptop (8 GB) with 24 GB RAM at the defaults: a
 25-frame (1 s) clip took about 6.5 minutes (~8.6 s per step, 2.1 GB peak VRAM).
@@ -180,6 +181,23 @@ To fit in 24 GB of RAM the worker loads in two stages: it encodes the prompt
 with the text encoder and frees it, then streams the transformer's float32
 weights into bfloat16 one tensor at a time. Keep a generous Windows page file
 (32 GB+) and close other heavy apps while generating.
+
+The worker stays running between clips, so only the first clip of a session
+pays the model load; later clips skip it (the prompt encoder still loads per
+clip, since keeping it too would not fit in 24 GB of RAM). It exits after
+`WAN22_KEEP_WARM_SECONDS` idle and when the backend stops.
+
+**Faster, few-step model (experimental).**
+[FastWan2.2-TI2V-5B](https://huggingface.co/fastvideo/fastwan2.2-ti2v-5b-fullattn-diffusers)
+is a distilled version of the same model that needs about 3 steps and no
+negative-prompt pass, so roughly 20x fewer transformer passes than the
+defaults. It is not yet verified with this project; to try it:
+
+```
+WAN22_MODEL_ID=FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers
+WAN22_STEPS=4
+WAN22_GUIDANCE_SCALE=1.0
+```
 
 Storyboards from the `placeholder` image provider are text cards, so Wan skips
 them and uses text-to-video for those scenes. Use `IMAGE_PROVIDER=onnx_directml`
@@ -378,6 +396,12 @@ while the backend process is running. Audio files remain in the
 generated-media directory; no binary audio data is stored in PostgreSQL.
 
 ### Movie Assembly and Final Rendering
+
+Scenes without a video clip are rendered from their storyboard image with a
+slow Ken Burns zoom or pan (direction varies per scene), which takes about a
+second per scene. Set `MOVIE_STILL_MOTION=none` to hold the still frame
+instead. A practical workflow is to let most scenes use storyboard motion and
+spend AI video generation time only on key scenes.
 
 `POST /api/movie/render` now reads the story's ordered scenes and assembles
 their existing local media into a real H.264/AAC MP4. It prefers each scene's
