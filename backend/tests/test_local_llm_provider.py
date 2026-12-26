@@ -150,3 +150,20 @@ async def test_server_error_is_execution_error():
 )
 def test_scene_count_scales_with_duration_and_is_bounded(minutes, expected):
     assert plan_scene_count(minutes) == expected
+
+
+@pytest.mark.anyio
+async def test_long_fields_are_clipped_to_database_column_sizes():
+    long_role = "The shy but quietly determined baker and reluctant protagonist " * 3
+    story = json.loads(json.dumps(STORY))
+    story["characters"][0]["role"] = long_role
+    story["scenes"][0]["mood"] = "Tense and anxious " * 10
+    story["scenes"][0]["location"] = "Very long location name " * 20
+
+    result = await _provider(_ok(json.dumps(story))).analyze("A valid story premise")
+
+    role = result["characters"][0]["role"]
+    assert len(role) <= 100 and long_role.startswith(role)
+    scene = result["scenes"][0]
+    assert len(scene["mood"]) <= 100
+    assert len(scene["heading"]) <= 255
