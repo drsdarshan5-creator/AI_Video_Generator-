@@ -163,6 +163,9 @@ class Settings(BaseSettings):
     )
     WAN22_OUTPUT_DIR: Path = GENERATED_DIR / "videos"
     WAN22_TIMEOUT_SECONDS: int = Field(default=3600, ge=60, le=14400)
+    # Keep the worker (and the loaded model) alive between clips; it exits after
+    # this many idle seconds to free RAM. 0 starts a fresh process per clip.
+    WAN22_KEEP_WARM_SECONDS: int = Field(default=600, ge=0, le=86400)
 
     @field_validator("WAN22_WIDTH", "WAN22_HEIGHT")
     @classmethod

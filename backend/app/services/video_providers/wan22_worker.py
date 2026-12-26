@@ -12,7 +12,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 def center_crop_box(src_w: int, src_h: int, dst_w: int, dst_h: int) -> Tuple[int, int, int, int]:
@@ -54,31 +54,30 @@ def transformer_shard_files(transformer_dir: Path) -> List[Path]:
     raise FileNotFoundError(f"No transformer weights found in {transformer_dir}")
 
 
-def _configure_offload(pipe: Any, payload: Dict[str, Any], torch: Any, device: Any) -> str:
-    mode = str(payload.get("offload", "group")).strip().lower()
-    if mode == "group":
-        # Leaf-level group offloading streams weights to the GPU layer by layer;
-        # much faster than sequential offload and fits the 5B model in 8 GB.
-        cpu = torch.device("cpu")
-        use_stream = bool(payload.get("group_offload_use_stream", False))
-        pipe.transformer.enable_group_offload(
-            onload_device=device, offload_device=cpu, offload_type="leaf_level",
-            use_stream=use_stream,
-        )
-        pipe.vae.enable_group_offload(
-            onload_device=device, offload_device=cpu, offload_type="leaf_level",
-        )
-        return "group"
+def _apply_group_offload(transformer: Any, vae: Any, payload: Dict[str, Any], torch: Any, device: Any) -> None:
+    """Leaf-level group offloading streams weights to the GPU layer by layer.
+
+    It is attached to the modules themselves, so the text-to-video and
+    image-to-video pipelines can share one offloaded transformer and VAE.
+    """
+    cpu = torch.device("cpu")
+    transformer.enable_group_offload(
+        onload_device=device, offload_device=cpu, offload_type="leaf_level",
+        use_stream=bool(payload.get("group_offload_use_stream", False)),
+    )
+    vae.enable_group_offload(onload_device=device, offload_device=cpu, offload_type="leaf_level")
+
+
+def _configure_pipeline_offload(pipe: Any, mode: str, device: Any) -> None:
+    """Pipeline-level offload for the non-group modes."""
     if mode == "sequential":
         pipe.enable_sequential_cpu_offload(device=device)
-        return "sequential"
-    if mode == "model":
+    elif mode == "model":
         pipe.enable_model_cpu_offload(device=device)
-        return "model"
-    if mode == "none":
+    elif mode == "none":
         pipe.to(device)
-        return "none"
-    raise ValueError(f"Unsupported Wan 2.2 offload mode: {mode}")
+    else:
+        raise ValueError(f"Unsupported Wan 2.2 offload mode: {mode}")
 
 
 def _resolve_model_dir(payload: Dict[str, Any]) -> Path:
@@ -177,27 +176,83 @@ def _load_transformer_low_memory(torch: Any, diffusers: Any, model_dir: Path) ->
     return model.eval()
 
 
-def _load_pipeline(
-    payload: Dict[str, Any], torch: Any, diffusers: Any, model_dir: Path, image_mode: bool
-) -> Any:
-    """Stage 2 pipeline: transformer and VAE only (prompts are pre-encoded)."""
-    transformer = _load_transformer_low_memory(torch, diffusers, model_dir)
-    # The model card loads the VAE in float32.
-    vae = diffusers.AutoencoderKLWan.from_pretrained(
-        str(model_dir), subfolder="vae", torch_dtype=torch.float32
-    )
-    pipeline_cls = diffusers.WanImageToVideoPipeline if image_mode else diffusers.WanPipeline
-    return pipeline_cls.from_pretrained(
-        str(model_dir),
-        transformer=transformer,
-        vae=vae,
-        text_encoder=None,
-        tokenizer=None,
-        torch_dtype=torch.bfloat16,
-    )
+class PipelineCache:
+    """Transformer, VAE and pipelines kept loaded between requests (--serve)."""
+
+    def __init__(self) -> None:
+        self.key: Optional[Tuple[Any, ...]] = None
+        self.transformer: Any = None
+        self.vae: Any = None
+        self.pipelines: Dict[bool, Any] = {}
+
+    def clear(self, torch: Any) -> None:
+        self.key = None
+        self.transformer = None
+        self.vae = None
+        self.pipelines = {}
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
-def _generate(payload: Dict[str, Any]) -> Dict[str, Any]:
+def cache_key(payload: Dict[str, Any], model_dir: Path, image_mode: bool) -> Tuple[Any, ...]:
+    """What forces a reload; group offload shares modules across both modes."""
+    mode = str(payload.get("offload", "group")).strip().lower()
+    key: Tuple[Any, ...] = (
+        str(model_dir), mode,
+        bool(payload.get("group_offload_use_stream", False)),
+        bool(payload.get("vae_tiling", True)),
+    )
+    # Pipeline-level offload hooks can't be shared, so other modes keep one
+    # pipeline and reload when switching between text and image input.
+    return key if mode == "group" else key + (image_mode,)
+
+
+def _get_pipeline(
+    cache: PipelineCache, payload: Dict[str, Any], torch: Any, diffusers: Any,
+    model_dir: Path, device: Any, image_mode: bool,
+) -> Tuple[Any, str, bool]:
+    """Pipeline for this request, loading the model only when needed.
+
+    Returns the pipeline, the offload mode and whether the model was reused.
+    """
+    mode = str(payload.get("offload", "group")).strip().lower()
+    key = cache_key(payload, model_dir, image_mode)
+    reused = cache.key == key
+    if not reused:
+        cache.clear(torch)
+        cache.transformer = _load_transformer_low_memory(torch, diffusers, model_dir)
+        # The model card loads the VAE in float32.
+        cache.vae = diffusers.AutoencoderKLWan.from_pretrained(
+            str(model_dir), subfolder="vae", torch_dtype=torch.float32
+        )
+        if payload.get("vae_tiling", True) and hasattr(cache.vae, "enable_tiling"):
+            try:
+                cache.vae.enable_tiling()
+            except (NotImplementedError, ValueError, AttributeError):
+                pass
+        if mode == "group":
+            _apply_group_offload(cache.transformer, cache.vae, payload, torch, device)
+        cache.key = key
+
+    pipe = cache.pipelines.get(image_mode)
+    if pipe is None:
+        pipeline_cls = diffusers.WanImageToVideoPipeline if image_mode else diffusers.WanPipeline
+        pipe = pipeline_cls.from_pretrained(
+            str(model_dir),
+            transformer=cache.transformer,
+            vae=cache.vae,
+            text_encoder=None,
+            tokenizer=None,
+            torch_dtype=torch.bfloat16,
+        )
+        if mode != "group":
+            _configure_pipeline_offload(pipe, mode, device)
+        cache.pipelines[image_mode] = pipe
+    return pipe, mode, reused
+
+
+def _generate(payload: Dict[str, Any], cache: PipelineCache) -> Dict[str, Any]:
     torch: Any = importlib.import_module("torch")
     diffusers: Any = importlib.import_module("diffusers")
     export_to_video: Any = importlib.import_module("diffusers.utils").export_to_video
@@ -217,13 +272,9 @@ def _generate(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     model_dir = _resolve_model_dir(payload)
     prompt_embeds, negative_embeds = _encode_prompts(payload, torch, diffusers, model_dir, device)
-    pipe = _load_pipeline(payload, torch, diffusers, model_dir, image_mode=image is not None)
-    offload_used = _configure_offload(pipe, payload, torch, device)
-    if payload.get("vae_tiling", True) and hasattr(pipe.vae, "enable_tiling"):
-        try:
-            pipe.vae.enable_tiling()
-        except (NotImplementedError, ValueError, AttributeError):
-            pass
+    pipe, offload_used, model_reused = _get_pipeline(
+        cache, payload, torch, diffusers, model_dir, device, image_mode=image is not None
+    )
 
     call_kwargs: Dict[str, Any] = {
         "prompt_embeds": prompt_embeds.to(device),
@@ -273,20 +324,54 @@ def _generate(payload: Dict[str, Any]) -> Dict[str, Any]:
         "device": str(device),
         "dtype": "bfloat16",
         "offload": offload_used,
+        "model_reused": model_reused,
         "gpu": gpu_name,
         "gpu_peak_allocated_bytes": peak_allocated,
     }
 
 
+def _respond(message: Dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def _serve() -> int:
+    """Handle one JSON request per stdin line, keeping the model loaded."""
+    cache = PipelineCache()
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+            if payload.get("command") == "shutdown":
+                _respond({"ok": True, "shutdown": True})
+                return 0
+            with contextlib.redirect_stdout(sys.stderr):
+                result = _generate(payload, cache)
+            _respond({"ok": True, "result": result})
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            if "OutOfMemory" in type(exc).__name__ or "out of memory" in str(exc).lower():
+                # Drop the cached model so the next request starts clean.
+                torch_module = sys.modules.get("torch")
+                if torch_module is not None:
+                    cache.clear(torch_module)
+            _respond({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+    return 0
+
+
 def main() -> int:
+    if "--serve" in sys.argv[1:]:
+        return _serve()
     try:
         payload = json.load(sys.stdin)
         with contextlib.redirect_stdout(sys.stderr):
-            result = _generate(payload)
-        sys.stdout.write(json.dumps({"ok": True, "result": result}) + "\n")
+            result = _generate(payload, PipelineCache())
+        _respond({"ok": True, "result": result})
         return 0
     except Exception as exc:
-        sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}) + "\n")
+        _respond({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
         traceback.print_exc(file=sys.stderr)
         return 1
 

@@ -6,6 +6,7 @@ When the request carries a storyboard image the clip is generated
 image-to-video, which keeps characters and sets consistent with the storyboard.
 """
 import asyncio
+import collections
 import json
 import logging
 import math
@@ -13,7 +14,7 @@ import os
 import re
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Deque, Dict, Optional
 
 from ...config import BASE_DIR, Settings, settings
 from .base import (
@@ -45,6 +46,14 @@ class Wan22VideoProvider(BaseVideoProvider):
     name = "wan22"
     supports_image_input = True
     _generation_lock = asyncio.Lock()
+
+    # One warm worker (``wan22_worker.py --serve``) is shared by every provider
+    # instance; routes create their own VideoService objects.
+    _warm_process: Optional[asyncio.subprocess.Process] = None
+    _warm_loop: Optional[asyncio.AbstractEventLoop] = None
+    _stderr_task: Optional["asyncio.Task[None]"] = None
+    _stderr_tail: Deque[str] = collections.deque(maxlen=200)
+    _idle_handle: Optional[asyncio.TimerHandle] = None
 
     def __init__(self, config: Optional[Settings] = None) -> None:
         self.config = config if config is not None else settings
@@ -172,7 +181,13 @@ class Wan22VideoProvider(BaseVideoProvider):
             except OSError:
                 logger.exception("Could not remove incomplete Wan 2.2 output %s.", output_path)
 
+    @staticmethod
+    def _worker_env() -> Dict[str, str]:
+        return {**os.environ, "HF_HUB_DISABLE_PROGRESS_BARS": "1", "TQDM_DISABLE": "1"}
+
     async def _run_worker(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.config.WAN22_KEEP_WARM_SECONDS > 0:
+            return await self._run_warm_worker(payload)
         try:
             process = await asyncio.create_subprocess_exec(
                 str(self.python_path),
@@ -181,11 +196,7 @@ class Wan22VideoProvider(BaseVideoProvider):
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env={
-                    **os.environ,
-                    "HF_HUB_DISABLE_PROGRESS_BARS": "1",
-                    "TQDM_DISABLE": "1",
-                },
+                env=self._worker_env(),
             )
         except OSError as exc:
             raise ProviderExecutionError(
@@ -229,6 +240,143 @@ class Wan22VideoProvider(BaseVideoProvider):
             )
         return response
 
+    # ----- warm worker ---------------------------------------------------
+
+    @classmethod
+    async def _drain_stderr(cls, process: asyncio.subprocess.Process) -> None:
+        """Keep reading worker stderr so a chatty worker never blocks on the pipe."""
+        assert process.stderr is not None
+        while True:
+            line = await process.stderr.readline()
+            if not line:
+                return
+            cls._stderr_tail.append(line.decode("utf-8", errors="replace").rstrip())
+
+    async def _ensure_warm_process(self) -> asyncio.subprocess.Process:
+        cls = type(self)
+        loop = asyncio.get_running_loop()
+        process = cls._warm_process
+        if process is not None and process.returncode is None and cls._warm_loop is loop:
+            return process
+        cls._warm_process = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                str(self.python_path),
+                str(self.worker_path),
+                "--serve",
+                cwd=str(BASE_DIR),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._worker_env(),
+            )
+        except OSError as exc:
+            raise ProviderExecutionError(
+                f"Could not start the warm Wan 2.2 runtime at {self.python_path}: {exc}"
+            ) from exc
+        cls._warm_process = process
+        cls._warm_loop = loop
+        cls._stderr_tail.clear()
+        cls._stderr_task = loop.create_task(cls._drain_stderr(process))
+        return process
+
+    def _schedule_idle_shutdown(self) -> None:
+        cls = type(self)
+        if cls._idle_handle is not None:
+            cls._idle_handle.cancel()
+        loop = asyncio.get_running_loop()
+        cls._idle_handle = loop.call_later(
+            self.config.WAN22_KEEP_WARM_SECONDS,
+            lambda: loop.create_task(cls.shutdown_warm_worker()),
+        )
+
+    @classmethod
+    async def shutdown_warm_worker(cls) -> None:
+        """Stop the warm worker and free its memory (idle timeout or app shutdown)."""
+        if cls._idle_handle is not None:
+            cls._idle_handle.cancel()
+            cls._idle_handle = None
+        process, cls._warm_process = cls._warm_process, None
+        if process is None:
+            return
+        if cls._warm_loop is not asyncio.get_running_loop():
+            # Started on another event loop (e.g. a previous test); just kill it.
+            if process.returncode is None:
+                process.kill()
+            return
+        try:
+            if process.returncode is None and process.stdin is not None:
+                try:
+                    process.stdin.write(b'{"command": "shutdown"}\n')
+                    await process.stdin.drain()
+                    process.stdin.close()
+                except (OSError, RuntimeError):
+                    pass
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=15)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            if cls._stderr_task is not None:
+                cls._stderr_task.cancel()
+                cls._stderr_task = None
+
+    async def _run_warm_worker(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        cls = type(self)
+        process = await self._ensure_warm_process()
+        assert process.stdin is not None and process.stdout is not None
+        if cls._idle_handle is not None:
+            cls._idle_handle.cancel()
+            cls._idle_handle = None
+        try:
+            process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            await process.stdin.drain()
+            while True:
+                raw_line = await asyncio.wait_for(
+                    process.stdout.readline(), timeout=self.config.WAN22_TIMEOUT_SECONDS
+                )
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not raw_line or line.startswith("{"):
+                    break
+        except asyncio.TimeoutError as exc:
+            await cls.shutdown_warm_worker()
+            raise ProviderExecutionError(
+                f"Wan 2.2 exceeded the configured {self.config.WAN22_TIMEOUT_SECONDS}-second timeout."
+            ) from exc
+        except asyncio.CancelledError:
+            await cls.shutdown_warm_worker()
+            raise
+        except OSError as exc:
+            await cls.shutdown_warm_worker()
+            raise ProviderExecutionError(f"Lost connection to the warm Wan 2.2 worker: {exc}") from exc
+
+        if not line:
+            if cls._stderr_task is not None:
+                await asyncio.wait([cls._stderr_task], timeout=2)
+            detail = "\n".join(cls._stderr_tail)[-4000:] or "Worker exited without output."
+            await cls.shutdown_warm_worker()
+            raise ProviderExecutionError(f"Warm Wan 2.2 worker terminated unexpectedly: {detail}")
+
+        try:
+            response = json.loads(line)
+        except json.JSONDecodeError as exc:
+            await cls.shutdown_warm_worker()
+            raise ProviderExecutionError(
+                f"Warm Wan 2.2 worker returned invalid output: {line[-1000:]}"
+            ) from exc
+
+        self._schedule_idle_shutdown()
+        if not response.get("ok"):
+            raise ProviderExecutionError(
+                f"Isolated Wan 2.2 generation failed: {response.get('error') or 'unknown worker error'}"
+            )
+        return response
+
+    # ----- generation ----------------------------------------------------
+
     async def generate_video(self, request: VideoGenerationRequest) -> VideoGenerationResult:
         payload = self._generation_parameters(request)
         if not self.is_available():
@@ -263,6 +411,7 @@ class Wan22VideoProvider(BaseVideoProvider):
                     "inference_steps": payload["inference_steps"],
                     "guidance_scale": payload["guidance_scale"],
                     "offload": generated.get("offload", payload["offload"]),
+                    "model_reused": generated.get("model_reused", False),
                     "seed": payload["seed"],
                     "device": generated.get("device"),
                     "dtype": generated.get("dtype"),

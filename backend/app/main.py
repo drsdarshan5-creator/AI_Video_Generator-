@@ -14,6 +14,10 @@ async def lifespan(app: FastAPI):
     """Lifecycle event handler for database initialization."""
     await init_db()
     yield
+    # Stop a warm Wan 2.2 worker so its model memory is released with the app.
+    from .services.video_providers import Wan22VideoProvider
+
+    await Wan22VideoProvider.shutdown_warm_worker()
 
 
 app = FastAPI(
