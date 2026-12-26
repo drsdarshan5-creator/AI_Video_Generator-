@@ -196,3 +196,59 @@ def test_movie_request_requires_ordered_scenes_and_visual_sources():
 
     with pytest.raises(ValueError, match="needs a video or storyboard image"):
         MovieSceneAssets(scene_number=1, duration_seconds=1)
+
+
+def _gradient_image(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = Image.new("RGB", (320, 240))
+    image.frombytes(bytes(
+        channel
+        for y in range(240)
+        for x in range(320)
+        for channel in (x * 255 // 319, y * 255 // 239, 128)
+    ))
+    image.save(path)
+
+
+def _frame(video: Path, select: str, out: Path) -> Image.Image:
+    subprocess.run(
+        [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
+         *select.split(), "-i", str(video), "-frames:v", "1", str(out)],
+        check=True, capture_output=True, timeout=30,
+    )
+    return Image.open(out).convert("RGB")
+
+
+@pytest.mark.parametrize(("motion", "moves"), [("kenburns", True), ("none", False)])
+def test_still_scenes_move_only_with_ken_burns(tmp_path, motion, moves):
+    _gradient_image(tmp_path / "images" / "still.png")
+    assembler = MovieAssembler(
+        media_root=tmp_path,
+        movies_dir=tmp_path / "movies",
+        ffmpeg_executable=imageio_ffmpeg.get_ffmpeg_exe(),
+        timeout_seconds=60,
+        still_motion=motion,
+    )
+    request = MovieAssemblyRequest(
+        movie_id=f"still-{motion}",
+        story_id="story-test",
+        title="Still",
+        fps=8,
+        resolution="320x240",
+        scenes=[MovieSceneAssets(scene_number=1, duration_seconds=2, image_path="/generated/images/still.png")],
+    )
+
+    result = assembler.assemble(request)
+
+    assert result.duration_seconds == pytest.approx(2)
+    first = _frame(result.output_path, "", tmp_path / "first.png")
+    last = _frame(result.output_path, "-sseof -0.2", tmp_path / "last.png")
+    difference = sum(
+        abs(a - b) for a, b in zip(first.tobytes(), last.tobytes())
+    ) / (320 * 240 * 3)
+    assert (difference > 2) is moves, difference
+
+
+def test_invalid_still_motion_is_rejected():
+    with pytest.raises(ValueError):
+        MovieAssembler(still_motion="spin")

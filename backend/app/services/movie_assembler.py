@@ -137,6 +137,41 @@ class MovieAssemblyError(RuntimeError):
     """Raised when source media cannot be combined into a valid movie."""
 
 
+STILL_MOTION_MODES = ("kenburns", "none")
+# Zoom amount for animated stills, and the oversampling factor that keeps
+# zoompan's integer cropping from visibly jittering.
+KEN_BURNS_ZOOM = 0.12
+KEN_BURNS_OVERSAMPLE = 3
+
+
+def ken_burns_filter(scene_index: int, frames: int, width: int, height: int, fps: int) -> str:
+    """FFmpeg filter that slowly zooms or pans across one still image.
+
+    The movement cycles through zoom in, pan right, zoom out and pan left by
+    scene so consecutive stills don't all move the same way. Expressions use
+    no commas, so they need no escaping inside the filtergraph.
+    """
+    last = max(frames - 1, 1)
+    progress = f"on/{last}"
+    centre_x = "iw/2-(iw/zoom/2)"
+    centre_y = "ih/2-(ih/zoom/2)"
+    pattern = scene_index % 4
+    if pattern == 0:  # zoom in
+        zoom, x, y = f"1+{KEN_BURNS_ZOOM}*{progress}", centre_x, centre_y
+    elif pattern == 1:  # pan right
+        zoom, x, y = f"{1 + KEN_BURNS_ZOOM}", f"(iw-iw/zoom)*{progress}", centre_y
+    elif pattern == 2:  # zoom out
+        zoom, x, y = f"{1 + KEN_BURNS_ZOOM}-{KEN_BURNS_ZOOM}*{progress}", centre_x, centre_y
+    else:  # pan left
+        zoom, x, y = f"{1 + KEN_BURNS_ZOOM}", f"(iw-iw/zoom)*(1-{progress})", centre_y
+    big_w, big_h = width * KEN_BURNS_OVERSAMPLE, height * KEN_BURNS_OVERSAMPLE
+    return (
+        f"scale={big_w}:{big_h}:force_original_aspect_ratio=increase,"
+        f"crop={big_w}:{big_h},"
+        f"zoompan=z={zoom}:x={x}:y={y}:d={frames}:s={width}x{height}:fps={fps}"
+    )
+
+
 class MovieAssembler:
     """Assemble local media files with FFmpeg without depending on ML runtimes."""
 
@@ -153,6 +188,7 @@ class MovieAssembler:
         movies_dir: Optional[Path] = None,
         ffmpeg_executable: Optional[str] = None,
         timeout_seconds: Optional[int] = None,
+        still_motion: Optional[str] = None,
     ) -> None:
         self.media_root = Path(media_root or settings.MEDIA_ROOT).resolve()
         self.movies_dir = Path(movies_dir or settings.MOVIES_DIR).resolve()
@@ -162,6 +198,9 @@ class MovieAssembler:
             if timeout_seconds is not None
             else settings.MOVIE_ASSEMBLY_TIMEOUT_SECONDS
         )
+        self.still_motion = (still_motion or settings.MOVIE_STILL_MOTION).strip().lower()
+        if self.still_motion not in STILL_MOTION_MODES:
+            raise ValueError(f"still_motion must be one of {STILL_MOTION_MODES}.")
 
     def assemble(
         self,
@@ -425,7 +464,10 @@ class MovieAssembler:
         video_input_indexes = []
         for _, video_path, image_path in visual_sources:
             input_index = len(video_input_indexes)
-            if image_path is not None:
+            if image_path is not None and self.still_motion == "kenburns":
+                # zoompan expands the single input frame into the scene's frames.
+                command.extend(["-i", str(image_path)])
+            elif image_path is not None:
                 command.extend(
                     [
                         "-loop",
@@ -467,9 +509,19 @@ class MovieAssembler:
                     )
 
         filter_parts = []
-        for index, (scene, _, _) in enumerate(visual_sources):
+        for index, (scene, _, image_path) in enumerate(visual_sources):
             duration = self._format_seconds(scene.duration_seconds)
             input_index = video_input_indexes[index]
+            if image_path is not None and self.still_motion == "kenburns":
+                frames = math.ceil(scene.duration_seconds * request.fps) + 1
+                filter_parts.append(
+                    f"[{input_index}:v:0]"
+                    f"{ken_burns_filter(index, frames, width, height, request.fps)},"
+                    f"setsar=1,format=yuv420p,"
+                    f"trim=duration={duration},setpts=PTS-STARTPTS,settb=AVTB"
+                    f"[scene{index}]"
+                )
+                continue
             filter_parts.append(
                 f"[{input_index}:v:0]"
                 f"fps={request.fps},"

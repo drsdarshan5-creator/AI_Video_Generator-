@@ -222,6 +222,9 @@ class Settings(BaseSettings):
     VIDEOS_DIR: Path = GENERATED_DIR / "videos"
     MOVIES_DIR: Path = GENERATED_DIR / "movies"
     MOVIE_ASSEMBLY_TIMEOUT_SECONDS: int = Field(default=1800, ge=30, le=7200)
+    # Scenes rendered from a still storyboard image: "kenburns" adds a slow
+    # zoom/pan so the movie isn't a slideshow; "none" holds the still frame.
+    MOVIE_STILL_MOTION: str = "kenburns"
     MODELS_DIR: Path = MODELS_DIR
 
     # AI Service API Keys (Optional/Configurable via .env)
