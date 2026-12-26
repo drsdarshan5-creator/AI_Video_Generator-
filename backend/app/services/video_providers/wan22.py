@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -26,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 MIN_FRAMES = 5
 DIMENSION_MULTIPLE = 32
+# Storyboards from the placeholder image provider are text cards, not pictures;
+# animating them produces artifacts, so those scenes use text-to-video instead.
+PLACEHOLDER_IMAGE_NAME = re.compile(r"^scene_\d+_[0-9a-f]{6}\.png$")
 
 
 def frames_for_duration(duration_seconds: float, fps: float, max_frames: int) -> int:
@@ -88,6 +92,9 @@ class Wan22VideoProvider(BaseVideoProvider):
             raise ValueError("Wan 2.2 image input must be inside the generated media directory.")
         if not image_path.is_file():
             raise ValueError(f"Wan 2.2 image input does not exist: {image_path.name}")
+        if PLACEHOLDER_IMAGE_NAME.match(image_path.name):
+            logger.info("Skipping placeholder storyboard %s; using text-to-video.", image_path.name)
+            return None
         return image_path
 
     def _generation_parameters(self, request: VideoGenerationRequest) -> Dict[str, Any]:

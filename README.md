@@ -171,9 +171,19 @@ frame during movie assembly. Tuning:
 | `WAN22_USE_STORYBOARD_IMAGE` | `true` | `false` forces text-to-video |
 | `WAN22_TIMEOUT_SECONDS` | `3600` | Per clip |
 
-Expect several minutes or more per clip on an 8 GB laptop GPU. With offloading
-the model weights live in system RAM (roughly 20+ GB in bfloat16), so 24 GB of
-RAM is tight: close other apps, and make sure Windows has a large page file. If you get CUDA
+Measured on an RTX 5050 Laptop (8 GB) with 24 GB RAM at the defaults: a
+25-frame (1 s) clip took about 6.5 minutes (~8.6 s per step, 2.1 GB peak VRAM).
+Time grows with frame count, so long scenes are much slower; set
+`WAN22_MAX_FRAMES=49` (~2 s clips) for faster iteration.
+
+To fit in 24 GB of RAM the worker loads in two stages: it encodes the prompt
+with the text encoder and frees it, then streams the transformer's float32
+weights into bfloat16 one tensor at a time. Keep a generous Windows page file
+(32 GB+) and close other heavy apps while generating.
+
+Storyboards from the `placeholder` image provider are text cards, so Wan skips
+them and uses text-to-video for those scenes. Use `IMAGE_PROVIDER=onnx_directml`
+to get real storyboard images for image-to-video. If you get CUDA
 out-of-memory errors, try `WAN22_OFFLOAD=sequential` or a smaller resolution
 such as 640×384. Don't run the local LLM, image and video models at the same
 time; the LLM unloads itself after each story.
