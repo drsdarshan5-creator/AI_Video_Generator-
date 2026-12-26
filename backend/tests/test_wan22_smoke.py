@@ -18,27 +18,35 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.mark.anyio
-async def test_wan22_generates_short_text_to_video_clip(tmp_path):
-    config = settings.model_copy(update={"WAN22_OUTPUT_DIR": tmp_path})
-    provider = Wan22VideoProvider(config)
-    assert provider.is_available(), f"Missing isolated runtime at {provider.python_path}"
-
+async def _clip(provider, prompt, seed):
     started = time.perf_counter()
     result = await provider.generate_video(
-        VideoGenerationRequest(
-            prompt="A paper boat drifting down a rain-soaked street, cinematic, soft light.",
-            duration_seconds=1,
-            seed=7,
-        )
+        VideoGenerationRequest(prompt=prompt, duration_seconds=1, seed=seed)
     )
     elapsed = time.perf_counter() - started
-
     assert result.status == "generated"
     assert result.output_path.is_file() and result.output_path.stat().st_size > 0
     assert result.metadata["frames"] == 25
+    print()
     print(
-        f"\nWan 2.2 smoke: {elapsed:.0f}s total, {result.inference_time_seconds:.0f}s inference, "
+        f"Wan 2.2 clip (model_reused={result.metadata['model_reused']}): "
+        f"{elapsed:.0f}s total, {result.inference_time_seconds:.0f}s inference, "
         f"peak VRAM {result.metadata['gpu_peak_allocated_bytes'] / 1e9:.1f} GB, "
-        f"offload={result.metadata['offload']}"
+        f"offload={result.metadata['offload']}, steps={result.metadata['inference_steps']}"
     )
+    return result
+
+
+@pytest.mark.anyio
+async def test_wan22_generates_clips_and_reuses_warm_model(tmp_path):
+    config = settings.model_copy(update={"WAN22_OUTPUT_DIR": tmp_path})
+    provider = Wan22VideoProvider(config)
+    assert provider.is_available(), f"Missing isolated runtime at {provider.python_path}"
+    try:
+        await _clip(provider, "A paper boat drifting down a rain-soaked street, cinematic, soft light.", 7)
+        second = await _clip(provider, "A lighthouse beam sweeping over a stormy sea at night.", 8)
+    finally:
+        await Wan22VideoProvider.shutdown_warm_worker()
+
+    if config.WAN22_KEEP_WARM_SECONDS > 0:
+        assert second.metadata["model_reused"] is True

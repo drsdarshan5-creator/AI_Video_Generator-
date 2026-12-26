@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import subprocess
@@ -32,6 +33,7 @@ def make_settings(tmp_path, **overrides):
         "WAN22_PYTHON_PATH": Path(sys.executable),
         "WAN22_OUTPUT_DIR": tmp_path / "videos",
         "MEDIA_ROOT": tmp_path,
+        "WAN22_KEEP_WARM_SECONDS": 0,
     }
     values.update(overrides)
     return Settings(**values)
@@ -269,3 +271,131 @@ def test_transformer_shard_files_single_file_and_missing(tmp_path):
     single = tmp_path / "diffusion_pytorch_model.safetensors"
     single.write_bytes(b"")
     assert transformer_shard_files(tmp_path) == [single]
+
+
+
+NEWLINE = bytes([10])
+
+
+class FakeServeProcess:
+    """Stands in for ``wan22_worker.py --serve``: one JSON line per request."""
+
+    def __init__(self, die_after=None):
+        self.returncode = None
+        self.requests = []
+        self._responses = asyncio.Queue()
+        self._die_after = die_after
+        self.stdin = self
+        self.stdout = self
+        self.stderr = FakeStderr()
+
+    # stdin
+    def write(self, data):
+        payload = json.loads(data)
+        if payload.get("command") == "shutdown":
+            self._responses.put_nowait(b'{"ok": true, "shutdown": true}' + NEWLINE)
+            self.returncode = 0
+            return
+        self.requests.append(payload)
+        if self._die_after is not None and len(self.requests) > self._die_after:
+            self.returncode = 1
+            self.stderr.lines.append(b"RuntimeError: CUDA error: device lost" + NEWLINE)
+            self._responses.put_nowait(b"")
+            return
+        Path(payload["output_path"]).write_bytes(b"mp4")
+        result = {
+            "mode": "text_to_video", "width": payload["width"], "height": payload["height"],
+            "frames": payload["frames"], "fps": payload["fps"], "inference_time_seconds": 30.0,
+            "offload": payload["offload"], "model_reused": len(self.requests) > 1,
+        }
+        self._responses.put_nowait(json.dumps({"ok": True, "result": result}).encode() + NEWLINE)
+
+    async def drain(self):
+        return None
+
+    def close(self):
+        return None
+
+    # stdout
+    async def readline(self):
+        return await self._responses.get()
+
+    async def wait(self):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+class FakeStderr:
+    def __init__(self):
+        self.lines = []
+
+    async def readline(self):
+        while not self.lines:
+            await asyncio.sleep(0.01)
+            if self.lines == [] and getattr(self, "closed", False):
+                return b""
+        return self.lines.pop(0)
+
+
+@pytest.mark.anyio
+async def test_warm_worker_is_reused_across_clips_and_shut_down(tmp_path, monkeypatch):
+    process = FakeServeProcess()
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(wan22.asyncio, "create_subprocess_exec", spawn)
+    provider = Wan22VideoProvider(make_settings(tmp_path, WAN22_KEEP_WARM_SECONDS=600))
+    try:
+        first = await provider.generate_video(make_request(seed=1))
+        # A different provider instance (as each route creates) shares the worker.
+        second = await Wan22VideoProvider(
+            make_settings(tmp_path, WAN22_KEEP_WARM_SECONDS=600)
+        ).generate_video(make_request(seed=2))
+    finally:
+        await Wan22VideoProvider.shutdown_warm_worker()
+
+    spawn.assert_awaited_once()
+    assert "--serve" in spawn.await_args.args
+    assert [r["seed"] for r in process.requests] == [1, 2]
+    assert first.metadata["model_reused"] is False
+    assert second.metadata["model_reused"] is True
+    assert process.returncode == 0  # graceful shutdown command
+    assert Wan22VideoProvider._warm_process is None
+
+
+@pytest.mark.anyio
+async def test_warm_worker_crash_reports_stderr_and_restarts(tmp_path, monkeypatch):
+    crashing = FakeServeProcess(die_after=0)
+    healthy = FakeServeProcess()
+    spawn = AsyncMock(side_effect=[crashing, healthy])
+    monkeypatch.setattr(wan22.asyncio, "create_subprocess_exec", spawn)
+    provider = Wan22VideoProvider(make_settings(tmp_path, WAN22_KEEP_WARM_SECONDS=600))
+    try:
+        with pytest.raises(ProviderExecutionError, match="device lost"):
+            await provider.generate_video(make_request())
+        result = await provider.generate_video(make_request())
+    finally:
+        await Wan22VideoProvider.shutdown_warm_worker()
+
+    assert result.status == "generated"
+    assert spawn.await_count == 2
+    assert list((tmp_path / "videos").glob("*.mp4")) == [result.output_path]
+
+
+@pytest.mark.anyio
+async def test_warm_worker_exits_after_idle_timeout(tmp_path, monkeypatch):
+    process = FakeServeProcess()
+    monkeypatch.setattr(wan22.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    config = make_settings(tmp_path, WAN22_KEEP_WARM_SECONDS=600)
+    object.__setattr__(config, "WAN22_KEEP_WARM_SECONDS", 0.05)  # below the validated minimum, for speed
+    provider = Wan22VideoProvider(config)
+    try:
+        await provider.generate_video(make_request())
+        for _ in range(100):
+            if Wan22VideoProvider._warm_process is None:
+                break
+            await asyncio.sleep(0.02)
+        assert Wan22VideoProvider._warm_process is None
+        assert process.returncode == 0
+    finally:
+        await Wan22VideoProvider.shutdown_warm_worker()

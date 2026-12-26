@@ -163,6 +163,9 @@ class Settings(BaseSettings):
     )
     WAN22_OUTPUT_DIR: Path = GENERATED_DIR / "videos"
     WAN22_TIMEOUT_SECONDS: int = Field(default=3600, ge=60, le=14400)
+    # Keep the worker (and the loaded model) alive between clips; it exits after
+    # this many idle seconds to free RAM. 0 starts a fresh process per clip.
+    WAN22_KEEP_WARM_SECONDS: int = Field(default=600, ge=0, le=86400)
 
     @field_validator("WAN22_WIDTH", "WAN22_HEIGHT")
     @classmethod
@@ -222,6 +225,9 @@ class Settings(BaseSettings):
     VIDEOS_DIR: Path = GENERATED_DIR / "videos"
     MOVIES_DIR: Path = GENERATED_DIR / "movies"
     MOVIE_ASSEMBLY_TIMEOUT_SECONDS: int = Field(default=1800, ge=30, le=7200)
+    # Scenes rendered from a still storyboard image: "kenburns" adds a slow
+    # zoom/pan so the movie isn't a slideshow; "none" holds the still frame.
+    MOVIE_STILL_MOTION: str = "kenburns"
     MODELS_DIR: Path = MODELS_DIR
 
     # AI Service API Keys (Optional/Configurable via .env)
