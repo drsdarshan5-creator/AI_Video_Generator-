@@ -49,7 +49,7 @@ def build_story_schema(scene_count: Optional[int] = None) -> Dict[str, Any]:
         "type": "object",
         "properties": {
             "name": _string("Character's name as used in dialogue"),
-            "role": _string("Narrative role, e.g. Protagonist, Antagonist, Mentor, Supporting"),
+            "role": _string("Narrative role in 1-4 words, e.g. Protagonist, Antagonist, Mentor"),
             "description": _string("One or two sentences of background and motivation"),
             "personality": _string("Key traits and mannerisms"),
             "appearance_description": _string(
@@ -81,7 +81,7 @@ def build_story_schema(scene_count: Optional[int] = None) -> Dict[str, Any]:
             },
             "location": _string("Short location name, e.g. Bakery Kitchen"),
             "time_of_day": {"type": "string", "enum": TIME_OF_DAY_VALUES},
-            "mood": _string("Emotional tone of the scene"),
+            "mood": _string("Emotional tone of the scene in 1-4 words"),
             "lighting": _string("Lighting description"),
             "weather": _string("Weather or environment conditions, or 'Indoors'"),
             "action_description": _string(
@@ -92,7 +92,7 @@ def build_story_schema(scene_count: Optional[int] = None) -> Dict[str, Any]:
                 "appearance and clothing), then action, setting, lighting, camera framing"
             ),
             "shot_type": _string("e.g. Wide establishing shot, Medium shot, Close-up"),
-            "camera_movement": _string("e.g. Static, Slow push-in, Pan left, Handheld"),
+            "camera_movement": _string("A few words, e.g. Static, Slow push-in, Pan left"),
             "duration_seconds": {"type": "integer", "minimum": 2, "maximum": MAX_SCENE_SECONDS},
             "dialogues": {"type": "array", "items": dialogue},
         },
@@ -112,7 +112,7 @@ def build_story_schema(scene_count: Optional[int] = None) -> Dict[str, Any]:
             "logline": _string("One-sentence hook stating protagonist, goal and conflict"),
             "synopsis": _string("A short paragraph covering beginning, middle and end"),
             "theme": _string("Central theme"),
-            "tone": _string("Overall tone"),
+            "tone": _string("Overall tone in a few words"),
             "characters": {"type": "array", "items": character, "minItems": 1},
             "scenes": scenes_schema,
         },
@@ -146,6 +146,31 @@ def build_user_prompt(premise: str, genre: str, target_duration_minutes: int) ->
 
 def _text(value: Any) -> str:
     return str(value).strip() if value is not None else ""
+
+
+# Column sizes in app/models/db_models.py; longer model output would make the
+# story insert fail, so short fields are clipped at a word boundary.
+FIELD_LIMITS = {
+    "name": 120,
+    "role": 100,
+    "title": 255,
+    "theme": 255,
+    "tone": 100,
+    "location": 200,  # leaves room for "INT. " and " - DUSK" in the 255-char heading
+    "mood": 100,
+    "lighting": 255,
+    "camera_movement": 100,
+}
+
+
+def _short(value: Any, field: str) -> str:
+    """Text clipped to the database column size for ``field``."""
+    text = _text(value)
+    limit = FIELD_LIMITS[field]
+    if len(text) <= limit:
+        return text
+    clipped = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return clipped or text[:limit]
 
 
 def _build_heading(
@@ -268,14 +293,14 @@ class LocalLLMStoryProvider(BaseStoryLLMProvider):
         for item in data.get("characters") or []:
             if not isinstance(item, dict):
                 continue
-            name = _text(item.get("name"))
+            name = _short(item.get("name"), "name")
             if not name or name.casefold() in seen_names:
                 continue
             seen_names.add(name.casefold())
             character = {
                 "id": f"char-{len(characters) + 1}",
                 "name": name,
-                "role": _text(item.get("role")) or "Supporting",
+                "role": _short(item.get("role"), "role") or "Supporting",
                 "description": _text(item.get("description")),
                 "personality": _text(item.get("personality")) or None,
                 "appearance_description": _text(item.get("appearance_description")) or None,
@@ -295,7 +320,7 @@ class LocalLLMStoryProvider(BaseStoryLLMProvider):
             if not action:
                 continue
             number = len(scenes) + 1
-            location = _text(item.get("location")) or None
+            location = _short(item.get("location"), "location") or None
             time_of_day = _text(item.get("time_of_day")).upper() or None
             heading = _build_heading(
                 _text(item.get("interior_exterior")), location, time_of_day, number
@@ -306,7 +331,7 @@ class LocalLLMStoryProvider(BaseStoryLLMProvider):
             except (TypeError, ValueError):
                 duration = TARGET_SECONDS_PER_SCENE
             dialogues = [
-                {"character_name": _text(line.get("character_name")), "text": _text(line.get("text"))}
+                {"character_name": _short(line.get("character_name"), "name"), "text": _text(line.get("text"))}
                 for line in item.get("dialogues") or []
                 if isinstance(line, dict)
                 and _text(line.get("character_name"))
@@ -317,13 +342,13 @@ class LocalLLMStoryProvider(BaseStoryLLMProvider):
                 "heading": heading,
                 "location": location,
                 "time_of_day": time_of_day,
-                "mood": _text(item.get("mood")) or None,
-                "lighting": _text(item.get("lighting")) or None,
+                "mood": _short(item.get("mood"), "mood") or None,
+                "lighting": _short(item.get("lighting"), "lighting") or None,
                 "weather": _text(item.get("weather")) or None,
                 "action_description": action,
                 "visual_prompt": visual_prompt,
                 "shot_type": _text(item.get("shot_type")) or "Medium shot",
-                "camera_movement": _text(item.get("camera_movement")) or "Static shot",
+                "camera_movement": _short(item.get("camera_movement"), "camera_movement") or "Static shot",
                 "duration_seconds": max(1, min(MAX_SCENE_SECONDS, duration)),
                 "dialogues": dialogues,
             })
@@ -334,11 +359,11 @@ class LocalLLMStoryProvider(BaseStoryLLMProvider):
             raise ProviderExecutionError("The local LLM did not return any scenes.")
 
         return {
-            "title": _text(data.get("title")) or "Untitled Story",
+            "title": _short(data.get("title"), "title") or "Untitled Story",
             "logline": _text(data.get("logline")),
             "synopsis": _text(data.get("synopsis")) or None,
-            "theme": _text(data.get("theme")) or None,
-            "tone": _text(data.get("tone")) or None,
+            "theme": _short(data.get("theme"), "theme") or None,
+            "tone": _short(data.get("tone"), "tone") or None,
             "genre": genre,
             "characters": characters,
             "scenes": scenes,

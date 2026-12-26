@@ -19,7 +19,11 @@ from app.services.video_providers import (
 )
 from app.services.video_providers import wan22
 from app.services.video_providers.wan22 import frames_for_duration
-from app.services.video_providers.wan22_worker import center_crop_box
+from app.services.video_providers.wan22_worker import (
+    center_crop_box,
+    keeps_fp32,
+    transformer_shard_files,
+)
 
 
 def make_settings(tmp_path, **overrides):
@@ -147,19 +151,19 @@ async def test_text_to_video_payload_and_result(tmp_path, monkeypatch):
 
 @pytest.mark.anyio
 async def test_storyboard_url_becomes_image_to_video(tmp_path, monkeypatch):
-    image = tmp_path / "images" / "scene_1.png"
+    image = tmp_path / "images" / "onnx_sd15_scene_1_ab12cd34.png"
     image.parent.mkdir()
     image.write_bytes(b"png")
     worker = FakeWorker()
     monkeypatch.setattr(wan22.asyncio, "create_subprocess_exec", AsyncMock(return_value=worker))
     provider = Wan22VideoProvider(make_settings(tmp_path))
 
-    result = await provider.generate_video(make_request(image_url="/generated/images/scene_1.png"))
+    result = await provider.generate_video(make_request(image_url="/generated/images/onnx_sd15_scene_1_ab12cd34.png"))
 
     assert worker.payload["image_path"] == str(image.resolve())
     assert worker.payload["frames"] == 81  # default when no duration is given
     assert result.metadata["mode"] == "image_to_video"
-    assert result.metadata["source_image"] == "scene_1.png"
+    assert result.metadata["source_image"] == "onnx_sd15_scene_1_ab12cd34.png"
 
 
 @pytest.mark.anyio
@@ -220,3 +224,48 @@ async def test_worker_failure_is_reported_and_output_removed(tmp_path, monkeypat
     assert result.status == "failed"
     assert "CUDA out of memory" in result.error
     assert list((tmp_path / "videos").iterdir()) == []
+
+
+@pytest.mark.anyio
+async def test_placeholder_storyboard_cards_fall_back_to_text_to_video(tmp_path, monkeypatch):
+    card = tmp_path / "images" / "scene_2_a1b2c3.png"
+    card.parent.mkdir()
+    card.write_bytes(b"png")
+    worker = FakeWorker()
+    monkeypatch.setattr(wan22.asyncio, "create_subprocess_exec", AsyncMock(return_value=worker))
+    provider = Wan22VideoProvider(make_settings(tmp_path))
+
+    result = await provider.generate_video(make_request(image_url="/generated/images/scene_2_a1b2c3.png"))
+
+    assert worker.payload["image_path"] is None
+    assert result.metadata["mode"] == "text_to_video"
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("blocks.0.norm2.weight", True),
+        ("condition_embedder.time_embedder.linear_1.weight", True),
+        ("scale_shift_table", True),
+        ("blocks.0.attn1.to_q.weight", False),
+        ("blocks.0.norm2_extra.weight", False),
+    ],
+)
+def test_keeps_fp32_matches_whole_module_names(name, expected):
+    keep = ("time_embedder", "scale_shift_table", "norm1", "norm2", "norm3")
+    assert keeps_fp32(name, keep) is expected
+
+
+def test_transformer_shard_files_reads_index(tmp_path):
+    (tmp_path / "diffusion_pytorch_model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "part-2.safetensors", "b": "part-1.safetensors", "c": "part-1.safetensors"}})
+    )
+    assert transformer_shard_files(tmp_path) == [tmp_path / "part-1.safetensors", tmp_path / "part-2.safetensors"]
+
+
+def test_transformer_shard_files_single_file_and_missing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        transformer_shard_files(tmp_path)
+    single = tmp_path / "diffusion_pytorch_model.safetensors"
+    single.write_bytes(b"")
+    assert transformer_shard_files(tmp_path) == [single]

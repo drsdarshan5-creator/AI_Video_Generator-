@@ -12,7 +12,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Iterable, List, Tuple
 
 
 def center_crop_box(src_w: int, src_h: int, dst_w: int, dst_h: int) -> Tuple[int, int, int, int]:
@@ -36,12 +36,29 @@ def fit_image(image: Any, width: int, height: int) -> Any:
     return image.crop(box).resize((width, height), pil_image.Resampling.LANCZOS)
 
 
+def keeps_fp32(param_name: str, keep_in_fp32_modules: Iterable[str]) -> bool:
+    """Whether a weight stays float32 (same matching rule diffusers uses)."""
+    parts = param_name.split(".")
+    return any(module in parts for module in keep_in_fp32_modules)
+
+
+def transformer_shard_files(transformer_dir: Path) -> List[Path]:
+    """Safetensors shards of the transformer, from the index when present."""
+    index_path = transformer_dir / "diffusion_pytorch_model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
+        return [transformer_dir / name for name in sorted(set(weight_map.values()))]
+    single = transformer_dir / "diffusion_pytorch_model.safetensors"
+    if single.is_file():
+        return [single]
+    raise FileNotFoundError(f"No transformer weights found in {transformer_dir}")
+
+
 def _configure_offload(pipe: Any, payload: Dict[str, Any], torch: Any, device: Any) -> str:
     mode = str(payload.get("offload", "group")).strip().lower()
     if mode == "group":
         # Leaf-level group offloading streams weights to the GPU layer by layer;
         # much faster than sequential offload and fits the 5B model in 8 GB.
-        hooks: Any = importlib.import_module("diffusers.hooks")
         cpu = torch.device("cpu")
         use_stream = bool(payload.get("group_offload_use_stream", False))
         pipe.transformer.enable_group_offload(
@@ -50,10 +67,6 @@ def _configure_offload(pipe: Any, payload: Dict[str, Any], torch: Any, device: A
         )
         pipe.vae.enable_group_offload(
             onload_device=device, offload_device=cpu, offload_type="leaf_level",
-        )
-        hooks.apply_group_offloading(
-            pipe.text_encoder, onload_device=device, offload_device=cpu,
-            offload_type="leaf_level",
         )
         return "group"
     if mode == "sequential":
@@ -68,27 +81,120 @@ def _configure_offload(pipe: Any, payload: Dict[str, Any], torch: Any, device: A
     raise ValueError(f"Unsupported Wan 2.2 offload mode: {mode}")
 
 
-def _load_pipeline(payload: Dict[str, Any], torch: Any, diffusers: Any, image_mode: bool) -> Any:
+def _resolve_model_dir(payload: Dict[str, Any]) -> Path:
+    """Local directory of the diffusers model, downloading it if allowed."""
     model_path = payload.get("model_path")
     if model_path:
         if not Path(model_path).is_dir():
             raise FileNotFoundError(f"Configured Wan 2.2 model path does not exist: {model_path}")
-        source = model_path
-    else:
-        source = payload["model_id"]
+        return Path(model_path)
+    hub: Any = importlib.import_module("huggingface_hub")
+    return Path(
+        hub.snapshot_download(
+            payload["model_id"],
+            revision=payload.get("model_revision") or None,
+            cache_dir=payload.get("cache_dir") or None,
+            local_files_only=bool(payload.get("local_files_only")),
+        )
+    )
 
-    kwargs: Dict[str, Any] = {"local_files_only": bool(model_path) or bool(payload.get("local_files_only"))}
-    if not model_path and payload.get("model_revision"):
-        kwargs["revision"] = payload["model_revision"]
-    if payload.get("cache_dir"):
-        kwargs["cache_dir"] = payload["cache_dir"]
 
-    # The model card loads the VAE in float32 and the rest in bfloat16.
+def _encode_prompts(
+    payload: Dict[str, Any], torch: Any, diffusers: Any, model_dir: Path, device: Any
+) -> Tuple[Any, Any]:
+    """Stage 1: encode prompts with only the text encoder loaded, then free it.
+
+    The UMT5 encoder is ~11 GB; keeping it out of memory while the transformer
+    loads is what lets the model fit in 24 GB of RAM.
+    """
+    hooks: Any = importlib.import_module("diffusers.hooks")
+    pipe = diffusers.WanPipeline.from_pretrained(
+        str(model_dir), transformer=None, vae=None, torch_dtype=torch.bfloat16,
+    )
+    try:
+        hooks.apply_group_offloading(
+            pipe.text_encoder, onload_device=device, offload_device=torch.device("cpu"),
+            offload_type="leaf_level",
+        )
+        with torch.no_grad():
+            prompt_embeds, negative_embeds = pipe.encode_prompt(
+                prompt=payload["prompt"],
+                negative_prompt=payload.get("negative_prompt") or None,
+                do_classifier_free_guidance=payload["guidance_scale"] > 1.0,
+                device=device,
+                dtype=torch.bfloat16,
+            )
+        prompt_embeds = prompt_embeds.detach().to("cpu")
+        if negative_embeds is not None:
+            negative_embeds = negative_embeds.detach().to("cpu")
+    finally:
+        del pipe
+        gc.collect()
+        torch.cuda.empty_cache()
+    return prompt_embeds, negative_embeds
+
+
+def _load_transformer_low_memory(torch: Any, diffusers: Any, model_dir: Path) -> Any:
+    """Stage 2: build the transformer tensor by tensor, casting to bfloat16.
+
+    The weights are float32 on disk (~18.6 GB). Loading a whole shard and then
+    casting needs far more memory than a 24 GB machine has; streaming one
+    tensor at a time keeps the peak near the final ~9.3 GB bfloat16 size.
+    """
+    accelerate: Any = importlib.import_module("accelerate")
+    accelerate_utils: Any = importlib.import_module("accelerate.utils")
+    safetensors: Any = importlib.import_module("safetensors")
+
+    transformer_dir = model_dir / "transformer"
+    model_cls = diffusers.WanTransformer3DModel
+    config = model_cls.load_config(str(transformer_dir))
+    with accelerate.init_empty_weights():
+        model = model_cls.from_config(config)
+    keep_fp32 = tuple(getattr(model, "_keep_in_fp32_modules", None) or ())
+
+    expected = set(model.state_dict().keys())
+    loaded = set()
+    for shard in transformer_shard_files(transformer_dir):
+        with safetensors.safe_open(str(shard), framework="pt", device="cpu") as weights:
+            for name in weights.keys():
+                if name not in expected:
+                    continue
+                dtype = torch.float32 if keeps_fp32(name, keep_fp32) else torch.bfloat16
+                tensor = weights.get_tensor(name).to(dtype)
+                # dtype must be explicit, or accelerate casts back to the
+                # placeholder's float32.
+                accelerate_utils.set_module_tensor_to_device(
+                    model, name, "cpu", value=tensor, dtype=dtype
+                )
+                loaded.add(name)
+                del tensor
+        gc.collect()
+
+    missing = expected - loaded
+    if missing:
+        sample = ", ".join(sorted(missing)[:5])
+        raise RuntimeError(f"Wan 2.2 transformer weights are missing {len(missing)} tensors: {sample}")
+    return model.eval()
+
+
+def _load_pipeline(
+    payload: Dict[str, Any], torch: Any, diffusers: Any, model_dir: Path, image_mode: bool
+) -> Any:
+    """Stage 2 pipeline: transformer and VAE only (prompts are pre-encoded)."""
+    transformer = _load_transformer_low_memory(torch, diffusers, model_dir)
+    # The model card loads the VAE in float32.
     vae = diffusers.AutoencoderKLWan.from_pretrained(
-        source, subfolder="vae", torch_dtype=torch.float32, **kwargs
+        str(model_dir), subfolder="vae", torch_dtype=torch.float32
     )
     pipeline_cls = diffusers.WanImageToVideoPipeline if image_mode else diffusers.WanPipeline
-    return pipeline_cls.from_pretrained(source, vae=vae, torch_dtype=torch.bfloat16, **kwargs)
+    return pipeline_cls.from_pretrained(
+        str(model_dir),
+        transformer=transformer,
+        vae=vae,
+        text_encoder=None,
+        tokenizer=None,
+        torch_dtype=torch.bfloat16,
+    )
 
 
 def _generate(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -109,7 +215,9 @@ def _generate(payload: Dict[str, Any]) -> Dict[str, Any]:
         with pil_image.open(payload["image_path"]) as source_image:
             image = fit_image(source_image, width, height)
 
-    pipe = _load_pipeline(payload, torch, diffusers, image_mode=image is not None)
+    model_dir = _resolve_model_dir(payload)
+    prompt_embeds, negative_embeds = _encode_prompts(payload, torch, diffusers, model_dir, device)
+    pipe = _load_pipeline(payload, torch, diffusers, model_dir, image_mode=image is not None)
     offload_used = _configure_offload(pipe, payload, torch, device)
     if payload.get("vae_tiling", True) and hasattr(pipe.vae, "enable_tiling"):
         try:
@@ -118,8 +226,8 @@ def _generate(payload: Dict[str, Any]) -> Dict[str, Any]:
             pass
 
     call_kwargs: Dict[str, Any] = {
-        "prompt": payload["prompt"],
-        "negative_prompt": payload.get("negative_prompt") or None,
+        "prompt_embeds": prompt_embeds.to(device),
+        "negative_prompt_embeds": negative_embeds.to(device) if negative_embeds is not None else None,
         "height": height,
         "width": width,
         "num_frames": frames,
